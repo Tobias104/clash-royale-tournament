@@ -1,6 +1,6 @@
 import { createClient } from 'npm:@supabase/supabase-js@2';
 
-// ===== Motor del torneo =====
+// ===== Reglas del torneo =====
 // Motor del torneo de doble eliminación para 8 o 16 jugadores (con byes si hay menos).
 // Código puro, sin dependencias: lo usan el sitio y las funciones del servidor.
 export const BYE = 'BYE';
@@ -225,6 +225,141 @@ export function feeders(def: MatchDef): string[] {
   return out;
 }
 
+// ===== Series y plazos =====
+// Reglas de una serie (BO3/BO5) jugada con batallas amistosas 1 vs 1: invitaciones, plazos, ausencias y resultado.
+// Código puro y probado: lo usan las funciones del servidor y el sitio.
+
+export const INVITE_MS = 5 * 60_000; // plazo para enviar la invitación
+export const ACCEPT_MS = 5 * 60_000; // plazo para aceptarla
+export type GameStatus = 'pending' | 'invited' | 'accepted' | 'played' | 'forfeit_invite' | 'forfeit_accept';
+export interface Game {
+  game_no: number;
+  inviter: string; // participante que debe enviar la invitación
+  ready_at: string; // desde cuándo corre el plazo de invitación
+  invited_at: string | null;
+  accepted_at: string | null;
+  winner: string | null;
+  status: GameStatus;
+  decided_at: string | null;
+  source: 'manual' | 'api' | 'deadline' | null;
+  review: boolean; // pide revisión de un administrador
+  note: string | null;
+}
+export interface BattleEv { at: string; winner: string }
+
+const toMs = (s: string) => Date.parse(s);
+const toIso = (n: number) => new Date(n).toISOString();
+
+/** Hasta cuándo corre el plazo vigente de una partida abierta (null si no hay plazo). */
+export function deadlineOf(g: Game): number | null {
+  if (g.winner) return null;
+  if (g.status === 'pending') return toMs(g.ready_at) + INVITE_MS;
+  if (g.status === 'invited' && g.invited_at) return toMs(g.invited_at) + ACCEPT_MS;
+  return null;
+}
+
+const lose = (g: Game, winner: string, status: 'forfeit_invite' | 'forfeit_accept', at: number): Game =>
+  ({ ...g, winner, status, decided_at: toIso(at), source: 'deadline' });
+
+/** Registra "se envió la invitación" o "se aceptó". Si el registro llega fuera de plazo, esa partida se pierde. */
+export function applyEvent(g: Game, a: string, b: string, event: 'invite' | 'accept', at: string): { game: Game; error?: string } {
+  if (g.winner) return { game: g, error: 'La partida ya terminó.' };
+  const invitee = g.inviter === a ? b : a;
+  const t = toMs(at);
+  if (Number.isNaN(t)) return { game: g, error: 'Hora inválida.' };
+  if (event === 'invite') {
+    if (g.status !== 'pending') return { game: g, error: 'La invitación ya está registrada.' };
+    if (t < toMs(g.ready_at)) return { game: g, error: 'La hora es anterior al momento en que la partida estaba disponible.' };
+    const dl = toMs(g.ready_at) + INVITE_MS;
+    if (t > dl) return { game: lose(g, invitee, 'forfeit_invite', dl) }; // el responsable no invitó a tiempo
+    return { game: { ...g, status: 'invited', invited_at: at } };
+  }
+  if (g.status !== 'invited' || !g.invited_at) return { game: g, error: 'Primero hay que registrar el envío de la invitación.' };
+  if (t < toMs(g.invited_at)) return { game: g, error: 'La aceptación no puede ser anterior al envío.' };
+  const dl = toMs(g.invited_at) + ACCEPT_MS;
+  if (t > dl) return { game: lose(g, g.inviter, 'forfeit_accept', dl) }; // el rival no aceptó a tiempo
+  return { game: { ...g, status: 'accepted', accepted_at: at } };
+}
+
+/** El ganador de una partida ya jugada (cargado por el personal). */
+export function recordWinner(g: Game, winner: string, at: string, note: string | null = null): Game {
+  return { ...g, winner, status: 'played', decided_at: at, source: 'manual', note };
+}
+
+export interface AdvanceIn { bestOf: BestOf; a: string; b: string; games: Game[]; firstReadyAt: string; now: string; battles?: BattleEv[] }
+export interface AdvanceOut {
+  games: Game[];
+  decided: { winner: string; score_a: number; score_b: number; decided_at: string } | null;
+}
+
+/**
+ * Hace avanzar la serie hasta el instante `now`: crea la partida siguiente cuando corresponde,
+ * toma como resultado las batallas detectadas y aplica las derrotas por vencimiento de plazo.
+ * Si hay una batalla detectada, manda sobre el plazo (queda marcada para revisión si llegó tarde).
+ */
+export function advance(p: AdvanceIn): AdvanceOut {
+  const games = p.games.map((g) => ({ ...g })).sort((x, y) => x.game_no - y.game_no);
+  const now = toMs(p.now);
+  const side = (id: string): Side => (id === p.a ? 'a' : 'b');
+  const battles = [...(p.battles ?? [])].sort((x, y) => toMs(x.at) - toMs(y.at));
+  const sides = () => games.filter((g) => g.winner).map((g) => side(g.winner as string));
+
+  for (let guard = 0; guard < 20; guard++) {
+    if (seriesState(p.bestOf, sides()).finished) break;
+    const last = games[games.length - 1];
+    if (!last || last.winner) {
+      const no = games.length + 1;
+      const first = games[0]?.winner ? side(games[0].winner) : null;
+      const inv = inviter(no, first);
+      if (!inv) break;
+      const ready = no === 1 ? p.firstReadyAt : (last.decided_at as string);
+      if (toMs(ready) > now) break; // todavía no corresponde jugarla
+      games.push({ game_no: no, inviter: inv === 'a' ? p.a : p.b, ready_at: ready, invited_at: null, accepted_at: null, winner: null, status: 'pending', decided_at: null, source: null, review: false, note: null });
+      continue;
+    }
+    const bt = battles.find((x) => toMs(x.at) > toMs(last.ready_at) && (x.winner === p.a || x.winner === p.b));
+    if (bt) {
+      const dl = deadlineOf(last);
+      last.winner = bt.winner; last.status = 'played'; last.decided_at = bt.at; last.source = 'api';
+      if (dl !== null && toMs(bt.at) > dl) { last.review = true; last.note = 'Batalla detectada fuera de plazo y sin registro de la invitación: revisar.'; }
+      battles.splice(battles.indexOf(bt), 1);
+      continue;
+    }
+    const dl = deadlineOf(last);
+    if (dl !== null && now > dl) {
+      const invitee = last.inviter === p.a ? p.b : p.a;
+      Object.assign(last, last.status === 'pending' ? lose(last, invitee, 'forfeit_invite', dl) : lose(last, last.inviter, 'forfeit_accept', dl));
+      continue;
+    }
+    break;
+  }
+  const st = seriesState(p.bestOf, sides());
+  const lastDone = [...games].reverse().find((g) => g.winner);
+  const decided = st.finished && st.winner && lastDone
+    ? { winner: st.winner === 'a' ? p.a : p.b, score_a: st.wa, score_b: st.wb, decided_at: lastDone.decided_at as string }
+    : null;
+  return { games, decided };
+}
+
+// ===== Calendario =====
+// Calendario automático: cada partido empieza cuando termina, en el peor caso, todo lo que lo alimenta.
+// Los partidos que pueden jugarse a la vez empiezan a la misma hora.
+
+export const GAME_MINUTES = 10; // 5 min para invitar + 5 min para aceptar, por partida
+export const durationMs = (bestOf: number): number => bestOf * GAME_MINUTES * 60_000; // BO3: 30 min, BO5: 50 min
+
+export interface Planned { start: number; end: number; conditional: boolean }
+
+export function buildSchedule(defs: MatchDef[], startMs: number): Record<string, Planned> {
+  const out: Record<string, Planned> = {};
+  for (const d of defs) {
+    const fs = feeders(d);
+    const start = fs.length ? Math.max(...fs.map((f) => out[f].end)) : startMs;
+    out[d.id] = { start, end: start + durationMs(d.bestOf), conditional: d.id === 'GF2' }; // el Reset solo se juega si hace falta
+  }
+  return out;
+}
+
 // ===== Utilidades del servidor =====
 
 export const cors = {
@@ -234,7 +369,8 @@ export const cors = {
 export const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { ...cors, 'Content-Type': 'application/json' } });
 
-export const admin = () => createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!);
+// Si Supabase retira las claves anteriores, alcanza con crear el secreto SB_SECRET_KEY con la clave nueva (sb_secret_...).
+export const admin = () => createClient(Deno.env.get('SUPABASE_URL')!, (Deno.env.get('SB_SECRET_KEY') ?? Deno.env.get('SUPABASE_SERVICE_ROLE_KEY'))!);
 export type Client = ReturnType<typeof admin>;
 
 /** Quién llama: valida el JWT del usuario y busca su rol en la tabla staff. */
@@ -248,10 +384,13 @@ export async function staffOf(sb: Client, req: Request): Promise<{ email: string
 }
 
 export interface Part { id: string; slot: number; display_name: string; player_tag: string }
+export type GameRow = Game & { tournament_id: string; match_id: string };
 export interface Ctx {
-  t: { id: string; size: number; status: string; start_at: string | null; bo_overrides: Record<string, unknown> };
+  t: { id: string; size: number; status: string; start_at: string | null; planned_start: string | null; schedule_published_at: string | null; bo_overrides: Record<string, unknown> };
   parts: Part[];
   rows: (Result & { decided_at: string })[];
+  games: GameRow[];
+  schedule: Record<string, string>; // match_id -> hora programada
   slots: Slot[];
   defs: MatchDef[];
   results: Record<string, Result & { decided_at: string }>;
@@ -259,10 +398,12 @@ export interface Ctx {
 }
 
 export async function load(sb: Client, tournamentId: string): Promise<Ctx | null> {
-  const [{ data: t }, { data: parts }, { data: rows }] = await Promise.all([
+  const [{ data: t }, { data: parts }, { data: rows }, { data: games }, { data: sched }] = await Promise.all([
     sb.from('tournaments').select('*').eq('id', tournamentId).maybeSingle(),
     sb.from('participants').select('*').eq('tournament_id', tournamentId),
     sb.from('match_results').select('*').eq('tournament_id', tournamentId),
+    sb.from('games').select('*').eq('tournament_id', tournamentId),
+    sb.from('match_schedule').select('*').eq('tournament_id', tournamentId),
   ]);
   if (!t) return null;
   const slots: Slot[] = Array.from({ length: t.size }, () => null);
@@ -270,11 +411,56 @@ export async function load(sb: Client, tournamentId: string): Promise<Ctx | null
   const defs = withBestOf(buildBracket(t.size), t.bo_overrides ?? {});
   const list = (rows ?? []) as (Result & { decided_at: string })[];
   const results = Object.fromEntries(list.map((r) => [r.match_id, r])) as Ctx['results'];
-  return { t, parts: (parts ?? []) as Part[], rows: list, slots, defs, results, state: resolve(defs, slots, results) };
+  const schedule = Object.fromEntries(((sched ?? []) as { match_id: string; scheduled_at: string }[]).map((s) => [s.match_id, s.scheduled_at]));
+  return { t, parts: (parts ?? []) as Part[], rows: list, games: (games ?? []) as GameRow[], schedule, slots, defs, results, state: resolve(defs, slots, results) };
 }
 
-export async function audit(sb: Client, actor: string, action: string, key: string, oldData: unknown, newData: unknown) {
-  await sb.from('audit_log').insert({ actor, action, table_name: 'match_results', row_key: key, old_data: oldData, new_data: newData });
+export async function audit(sb: Client, actor: string, action: string, table: string, key: string, oldData: unknown, newData: unknown) {
+  await sb.from('audit_log').insert({ actor, action, table_name: table, row_key: key, old_data: oldData, new_data: newData });
+}
+
+const GAME_KEYS: (keyof Game)[] = ['game_no', 'inviter', 'ready_at', 'invited_at', 'accepted_at', 'winner', 'status', 'decided_at', 'source', 'review', 'note'];
+export const rowToGame = (r: GameRow): Game => Object.fromEntries(GAME_KEYS.map((k) => [k, r[k]])) as unknown as Game;
+const sameInstant = (x: unknown, y: unknown) => (typeof x === 'string' && typeof y === 'string' ? Date.parse(x) === Date.parse(y) : x === y);
+
+/** Desde cuándo se puede jugar la primera partida: la hora programada y el fin de los partidos que lo alimentan. */
+export function firstReadyAt(ctx: Ctx, def: MatchDef): string {
+  const base = ctx.schedule[def.id] ?? ctx.t.start_at ?? new Date().toISOString();
+  const times = [Date.parse(base), ...feeders(def).map((f) => (ctx.results[f] ? Date.parse(ctx.results[f].decided_at) : 0))];
+  return new Date(Math.max(...times)).toISOString();
+}
+
+/** Guarda las partidas que cambiaron y, si la serie ya está decidida, su resultado. */
+export async function saveSeries(sb: Client, ctx: Ctx, matchId: string, out: AdvanceOut, actor: string): Promise<boolean> {
+  const before = ctx.games.filter((g) => g.match_id === matchId);
+  let changed = false;
+  for (const g of out.games) {
+    const old = before.find((b) => b.game_no === g.game_no) ?? null;
+    const row = { ...g, tournament_id: ctx.t.id, match_id: matchId };
+    if (old && GAME_KEYS.every((k) => sameInstant(old[k], row[k]))) continue;
+    const { error } = await sb.from('games').upsert(row);
+    if (error) throw new Error(error.message);
+    await audit(sb, actor, old ? 'UPDATE_GAME' : 'CREATE_GAME', 'games', `${ctx.t.id}:${matchId}:${g.game_no}`, old, row);
+    changed = true;
+  }
+  if (out.decided && !ctx.results[matchId]) {
+    const row = { tournament_id: ctx.t.id, match_id: matchId, winner: out.decided.winner, score_a: out.decided.score_a, score_b: out.decided.score_b, source: 'games', decided_at: out.decided.decided_at };
+    const { error } = await sb.from('match_results').upsert(row);
+    if (error) throw new Error(error.message);
+    await audit(sb, actor, 'SET_RESULT', 'match_results', `${ctx.t.id}:${matchId}`, null, row);
+    changed = true;
+  }
+  return changed;
+}
+
+/** Borra las partidas de enfrentamientos cuyos rivales ya no son los mismos. */
+export async function pruneGames(sb: Client, ctx: Ctx, actor: string) {
+  for (const g of ctx.games) {
+    const m = ctx.state[g.match_id];
+    if (m && isReal(m.a) && isReal(m.b) && (g.inviter === m.a || g.inviter === m.b)) continue;
+    await sb.from('games').delete().eq('tournament_id', ctx.t.id).eq('match_id', g.match_id).eq('game_no', g.game_no);
+    await audit(sb, actor, 'PRUNE_GAME', 'games', `${ctx.t.id}:${g.match_id}:${g.game_no}`, g, null);
+  }
 }
 
 /** Si el torneo ya tiene campeón, lo cierra y lo deja como historial. */
@@ -290,8 +476,10 @@ export async function finalize(sb: Client, ctx: Ctx): Promise<boolean> {
 
 // ===== Función result =====
 
-interface Body { tournament_id?: string; match_id?: string; score_a?: number; score_b?: number; clear?: boolean; confirm_cascade?: boolean }
+interface Body { tournament_id?: string; match_id?: string; score_a?: number; score_b?: number; clear?: boolean; confirm_cascade?: boolean; reason?: string }
 
+// Carga excepcional de un resultado completo. Lo normal es que el resultado salga de las partidas (función "game")
+// o de las batallas detectadas; por eso acá se exige un motivo, que queda en el registro de cambios.
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });
   try {
@@ -300,6 +488,8 @@ Deno.serve(async (req) => {
     if (!who || !['owner', 'admin'].includes(who.role)) return json({ error: 'No tenés permiso para cargar resultados.' });
     const b = (await req.json()) as Body;
     if (typeof b.tournament_id !== 'string' || typeof b.match_id !== 'string') return json({ error: 'Faltan datos.' });
+    const reason = (b.reason ?? '').trim();
+    if (reason.length < 5) return json({ error: 'Explicá el motivo: es una intervención excepcional y queda registrada.' });
 
     const ctx = await load(sb, b.tournament_id);
     if (!ctx) return json({ error: 'Torneo inexistente.' });
@@ -316,7 +506,7 @@ Deno.serve(async (req) => {
         const need = Math.floor(m.def.bestOf / 2) + 1;
         return json({ error: `Resultado imposible: es un mejor de ${m.def.bestOf}, así que gana quien llega a ${need} victorias y el otro tiene menos.` });
       }
-      row = { tournament_id: ctx.t.id, match_id: b.match_id, winner: sa > sb2 ? m.a : m.b, score_a: sa, score_b: sb2, source: 'manual', decided_at: new Date().toISOString() };
+      row = { tournament_id: ctx.t.id, match_id: b.match_id, winner: sa > sb2 ? m.a : m.b, score_a: sa, score_b: sb2, source: 'manual', decided_at: new Date().toISOString(), note: reason };
     } else if (!old) return json({ error: 'Ese enfrentamiento no tiene resultado para borrar.' });
 
     // Si cambia el ganador de algo ya decidido, se borran los resultados que dependían de él: hay que confirmarlo.
@@ -341,15 +531,16 @@ Deno.serve(async (req) => {
       const { error } = await sb.from('match_results').delete().eq('tournament_id', ctx.t.id).eq('match_id', b.match_id);
       if (error) return json({ error: error.message });
     }
-    await audit(sb, who.email, row ? 'SET_RESULT' : 'CLEAR_RESULT', `${ctx.t.id}:${b.match_id}`, old, row);
+    await audit(sb, who.email, row ? 'SET_RESULT_MANUAL' : 'CLEAR_RESULT', 'match_results', `${ctx.t.id}:${b.match_id}`, old, row ?? { reason });
 
-    // Limpieza: se borra todo resultado que ya no corresponde al bracket actual
+    // Limpieza: se borra todo resultado y toda partida que ya no corresponde al bracket actual
     let after = (await load(sb, ctx.t.id))!;
     for (const r of after.rows.filter((x) => !after.state[x.match_id]?.result)) {
       await sb.from('match_results').delete().eq('tournament_id', ctx.t.id).eq('match_id', r.match_id);
-      await audit(sb, who.email, 'PRUNE_RESULT', `${ctx.t.id}:${r.match_id}`, r, null);
+      await audit(sb, who.email, 'PRUNE_RESULT', 'match_results', `${ctx.t.id}:${r.match_id}`, r, null);
     }
     after = (await load(sb, ctx.t.id))!;
+    await pruneGames(sb, after, who.email);
     const finished = await finalize(sb, after);
     return json({ ok: true, finished });
   } catch (e) {

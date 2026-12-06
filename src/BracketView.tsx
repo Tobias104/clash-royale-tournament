@@ -1,19 +1,21 @@
-import { useRef, useState, useEffect } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { TransformComponent, TransformWrapper, useControls } from 'react-zoom-pan-pinch';
+import type { ReactZoomPanPinchRef } from 'react-zoom-pan-pinch';
 import { BYE, isReal, standings } from './lib';
 import type { Resolved, Size, Slot, Src } from './lib';
-import { buildLayout, PW } from './layout';
+import { buildLayout, focusBox, PW } from './layout';
 import type { EdgeL, PillL } from './layout';
 
 type State = Record<string, Resolved>;
+const reduced = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-function Controls({ fit }: { fit: number }) {
+function Controls({ fit, onFit }: { fit: number; onFit: () => void }) {
   const { zoomIn, zoomOut, centerView } = useControls();
   return (
     <div className="ctl">
-      <button onClick={() => zoomIn(0.4, 250)} aria-label="Acercar">+</button>
-      <button onClick={() => zoomOut(0.4, 250)} aria-label="Alejar">−</button>
-      <button onClick={() => centerView(fit, 350)} aria-label="Ver todo el bracket">⤢</button>
+      <button onClick={() => zoomIn(0.4, reduced() ? 0 : 250)} aria-label="Acercar">+</button>
+      <button onClick={() => zoomOut(0.4, reduced() ? 0 : 250)} aria-label="Alejar">−</button>
+      <button onClick={() => { onFit(); centerView(fit, reduced() ? 0 : 350); }} aria-label="Ver todo el bracket">⤢</button>
     </div>
   );
 }
@@ -24,22 +26,53 @@ interface Props {
   slots: Slot[];
   names: Map<string, string>;
   hasPlayers: boolean;
+  embedded?: boolean; // dentro de otra pantalla (Reglas, Historial): ocupa menos alto
+  active?: string | null; // enfrentamiento abierto en este momento
   onOpen: (id: string) => void;
 }
 
-export default function BracketView({ size, state, slots, names, hasPlayers, onOpen }: Props) {
+export default function BracketView({ size, state, slots, names, hasPlayers, embedded, active, onOpen }: Props) {
   const L = buildLayout(size);
+  const k = size === 16 ? 4 : 3;
+  const R = 2 * (k - 1);
   const down = useRef<[number, number] | null>(null);
-  const fit = Math.min(window.innerWidth / L.w, window.innerHeight / L.h) * 0.96;
+  const wrapRef = useRef<ReactZoomPanPinchRef | null>(null);
+  const fit = Math.min(window.innerWidth / L.w, (window.innerHeight * (embedded ? 0.62 : 1)) / L.h) * 0.96;
   const [intro, setIntro] = useState(true);
   const [hint, setHint] = useState(true);
+  const [focus, setFocus] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
   useEffect(() => {
     const a = setTimeout(() => setIntro(false), 1800);
     const b = setTimeout(() => setHint(false), 9000);
     return () => { clearTimeout(a); clearTimeout(b); };
   }, []);
 
+  // Al cerrar el enfrentamiento, la vista vuelve sola al bracket completo
+  useEffect(() => {
+    if (active || pending || !focus) return;
+    const id = window.setTimeout(() => { setFocus(null); wrapRef.current?.centerView(fit, reduced() ? 0 : 500, 'easeOutCubic'); }, embedded ? 900 : 0);
+    return () => window.clearTimeout(id);
+  }, [active, pending, focus, embedded, fit]);
+
+  // Acerca la cámara a la rama del enfrentamiento y, un instante después, abre su vista
+  function focusAndOpen(id: string) {
+    const box = focusBox(L, id);
+    const el = wrapRef.current?.instance?.wrapperComponent as HTMLElement | null | undefined;
+    const ms = reduced() ? 0 : 550;
+    if (box && el && wrapRef.current) {
+      const W = el.clientWidth;
+      const H = el.clientHeight;
+      const s = Math.max(fit, Math.min(W / (box.w + 280), H / (box.h + 280), 2.4));
+      wrapRef.current.setTransform(W / 2 - (box.x + box.w / 2) * s, H / 2 - (box.y + box.h / 2) * s, s, ms, 'easeOutCubic');
+    }
+    setFocus(id === 'GF2' ? 'GF1' : id);
+    setPending(true);
+    window.setTimeout(() => { onOpen(id); setPending(false); }, ms ? ms - 30 : 0);
+  }
+
   const byKey = new Map<string, PillL>(L.pills.map((p) => [p.key, p] as [string, PillL]));
+  const rel = focus ? new Set(focusBox(L, focus)?.keys ?? []) : null;
   const value = (ref: Src | 'champ'): Slot => {
     if (!hasPlayers) return null;
     if (ref === 'champ') return standings(state).champion;
@@ -55,13 +88,16 @@ export default function BracketView({ size, state, slots, names, hasPlayers, onO
     const v = value(byKey.get(e.from)!.ref);
     return isReal(v) && m.winner === v;
   };
+  const tierOf = (open: string) => (open === 'GF1' ? 'tier-gf' : open === `W${k}.1` ? 'tier-wf' : open === `L${R}.1` || open === `L${R - 1}.1` ? 'tier-lf' : '');
   const g2 = state.GF2;
   const showReset = !!g2 && !g2.skipped && isReal(g2.a) && isReal(g2.b);
+  const gf = focusBox(L, 'GF1');
 
   return (
-    <div className="stage">
+    <div className={'stage' + (embedded ? ' embedded' : '')}>
       <TransformWrapper
         key={size}
+        ref={wrapRef}
         initialScale={fit}
         minScale={fit * 0.5}
         maxScale={4}
@@ -73,7 +109,7 @@ export default function BracketView({ size, state, slots, names, hasPlayers, onO
         velocityAnimation={{ sensitivity: 1.2, animationTime: 500, animationType: 'easeOutCubic' }}
         alignmentAnimation={{ disabled: true }}
       >
-        <Controls fit={fit} />
+        <Controls fit={fit} onFit={() => setFocus(null)} />
         <TransformComponent wrapperClass="zoomwrap" contentStyle={{ width: L.w, height: L.h }}>
           <div className="canvas" style={{ width: L.w, height: L.h }}>
             <img
@@ -84,6 +120,7 @@ export default function BracketView({ size, state, slots, names, hasPlayers, onO
               draggable={false}
               onError={(e) => { e.currentTarget.style.display = 'none'; }}
             />
+            {gf && <div className="gfglow" style={{ left: gf.x - 150, top: gf.y - 110, width: gf.w + 300, height: gf.h + 220 }} />}
             <svg className="lines" width={L.w} height={L.h} aria-hidden="true">
               <defs>
                 <marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
@@ -91,15 +128,15 @@ export default function BracketView({ size, state, slots, names, hasPlayers, onO
                 </marker>
               </defs>
               {L.edges.map((e) => (
-                <path key={e.d} d={e.d} className={'base' + (e.drop ? ' drop' : '')} markerEnd={e.arrow ? 'url(#ah)' : undefined} />
+                <path key={e.d} d={e.d} className={'base' + (e.drop ? ' drop' : '') + (focus && e.match !== focus ? ' dimmed' : '')} markerEnd={e.arrow ? 'url(#ah)' : undefined} />
               ))}
               {L.edges.filter(lit).map((e) => (
-                <path key={'l' + e.d} d={e.d} pathLength={1} className="lit" />
+                <path key={'l' + e.d} d={e.d} pathLength={1} className={'lit' + (focus && e.match !== focus ? ' dimmed' : '')} />
               ))}
             </svg>
 
             {L.texts.map((t, i) => (
-              <div key={i} className={t.cls} style={{ left: t.x, top: t.y }}>{t.t}</div>
+              <div key={i} className={t.cls + (focus ? ' dimmed' : '')} style={{ left: t.x, top: t.y }}>{t.t}</div>
             ))}
 
             {L.pills.map((p) => {
@@ -110,11 +147,14 @@ export default function BracketView({ size, state, slots, names, hasPlayers, onO
               const text = name || (!hasPlayers && p.seed ? `Jugador ${p.seed}` : p.ph ?? '');
               const won = real && m.winner === v;
               const out = real && isReal(m.loser) && m.loser === v;
-              const cls = ['pill', p.kind, real && 'real', won && 'won', out && 'out', p.h > 31 && 'tall', !text && 'blank'].filter(Boolean).join(' ');
+              const cls = ['pill', p.kind, tierOf(p.open), real && 'real', won && 'won', out && 'out', real && !intro && 'fresh', p.h > 31 && 'tall', !text && 'blank', rel && !rel.has(p.key) && 'dim']
+                .filter(Boolean)
+                .join(' ');
               return (
                 <div
                   key={p.key + (v ?? '')}
                   className={cls}
+                  title={text || undefined}
                   style={{ left: p.x, top: p.y, width: PW, height: p.h, animationDelay: intro ? `${((p.x / L.w) * 0.9).toFixed(2)}s` : undefined }}
                   role="button"
                   tabIndex={0}
@@ -122,9 +162,9 @@ export default function BracketView({ size, state, slots, names, hasPlayers, onO
                   onClick={(e) => {
                     const d = down.current;
                     if (d && Math.hypot(e.clientX - d[0], e.clientY - d[1]) > 6) return; // fue un arrastre
-                    onOpen(p.open);
+                    focusAndOpen(p.open);
                   }}
-                  onKeyDown={(e) => { if (e.key === 'Enter') onOpen(p.open); }}
+                  onKeyDown={(e) => { if (e.key === 'Enter') focusAndOpen(p.open); }}
                 >
                   {p.kind === 'champ' && real ? (
                     <><small>Campeón del torneo</small><span>{name}</span></>
@@ -135,14 +175,14 @@ export default function BracketView({ size, state, slots, names, hasPlayers, onO
               );
             })}
             {showReset && (
-              <button className="reset" style={{ left: L.reset.x, top: L.reset.y, width: L.reset.w, height: L.reset.h }} onClick={() => onOpen('GF2')}>
+              <button className="reset" style={{ left: L.reset.x, top: L.reset.y, width: L.reset.w, height: L.reset.h }} onClick={() => focusAndOpen('GF2')}>
                 Gran final · Reset
               </button>
             )}
           </div>
         </TransformComponent>
       </TransformWrapper>
-      {hint && <p className="hint">Arrastrá para moverte · rueda o pellizco para el zoom · tocá un jugador para ver su perfil</p>}
+      {hint && !embedded && <p className="hint">Arrastrá para moverte · rueda o pellizco para el zoom · tocá un jugador para ver su enfrentamiento</p>}
     </div>
   );
 }

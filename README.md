@@ -1,43 +1,40 @@
 # Torneo Clash Royale en vivo
 
-Bracket de doble eliminación (principal, perdedores, repechaje y gran final) con zoom, perfiles de jugadores y detección automática de resultados vía RoyaleAPI.
+Doble eliminación para 8 o 16 jugadores (bracket principal, de perdedores, repechaje, Gran Final con Reset), series BO3/BO5,
+resultados en tiempo real, roles, registro de cambios e historial de torneos.
 
-**Stack 100 % gratis:** React + TypeScript + Vite (GitHub Pages) · Supabase (base de datos, login, tiempo real, Edge Functions, cron).
+**Stack gratis:** React + TypeScript + Vite (GitHub Pages) · Supabase (base de datos, login, tiempo real, funciones).
 
-## 1. Supabase
-1. Creá un proyecto en https://supabase.com (plan Free).
-2. En **SQL Editor** pegá `supabase/schema.sql`. Antes, cambiá `tu_correo@ejemplo.com` por tu correo (serás el dueño).
-3. En **Authentication → Providers → Email** dejá activada la confirmación de correo.
+## Estructura
+- `src/` sitio web (`layout.ts` dibuja el bracket para 8 o 16 jugadores).
+- `supabase/functions/_shared/engine.ts` reglas del torneo (probadas): `node --experimental-strip-types supabase/functions/_shared/engine.test.ts`
+- `tests/layout.test.ts` comprueba que no haya cajas superpuestas ni flechas cruzando cajas.
+- `supabase/migrations/0002_v2.sql` tablas, permisos (RLS), roles y auditoría.
+- `supabase/functions/` funciones del servidor (`result`, `sync`, `player`) y `supabase/dashboard/` las mismas en un solo archivo para pegar en el panel de Supabase.
 
-## 2. Clave de la API de Clash Royale
-1. En https://developer.clashroyale.com creá una clave y en las IP permitidas poné **`45.79.218.79`** (proxy de RoyaleAPI, así no necesitás IP fija).
-2. Instalá la CLI de Supabase y, en la carpeta del repo:
-```bash
-supabase login
-supabase link --project-ref TU_REF
-supabase secrets set CR_API_KEY=tu_clave CRON_SECRET=una_frase_larga_al_azar
-supabase functions deploy sync --no-verify-jwt
-supabase functions deploy player --no-verify-jwt
-```
-3. Editá `supabase/cron.sql` (TU_REF y TU_CRON_SECRET) y ejecutalo en el SQL Editor: sincroniza cada minuto.
+## Puesta en marcha
+1. Subir `src` y `supabase` al repositorio (GitHub compila y publica solo).
+2. Supabase → SQL Editor → ejecutar en orden `supabase/migrations/0002_v2.sql`, `0003_series_calendar.sql`, `0004_profiles.sql`, `0005_visual.sql` y `0006_evidence.sql`.
+3. Supabase → Edge Functions → crear una función por cada archivo de `supabase/dashboard/` (`result`, `game`, `schedule`, `sync`, `player`), pegando su contenido, con la verificación de JWT desactivada.
+4. Secretos de las funciones: `CR_API_KEY` (clave de Clash Royale con la IP 45.79.218.79) y `CRON_SECRET`; después ejecutar `supabase/cron.sql` para que `sync` corra cada minuto.
 
-## 3. Probar en tu PC
-```bash
-cp .env.example .env     # completá URL y anon key (Settings → API)
-npm install
-npm run dev
-```
+## Pruebas
+- `node --experimental-strip-types supabase/functions/_shared/engine.test.ts` reglas del torneo (doble eliminación, Reset, byes).
+- `.../series.test.ts` series, plazos y calendario. `tests/layout.test.ts` dibujo del bracket. `tests/stats.test.ts` estadísticas y zonas horarias.
+- `tests/integration.test.ts` torneos completos simulados de punta a punta.
+- `supabase/tests/permisos.sql` prueba de permisos para correr en el SQL Editor de Supabase.
 
-## 4. Publicar en GitHub Pages
-1. Repo → **Settings → Pages → Source: GitHub Actions**.
-2. Repo → **Settings → Secrets and variables → Actions** → creá `VITE_SUPABASE_URL` y `VITE_SUPABASE_ANON_KEY`.
-3. Subí el código a `main`: el workflow `.github/workflows/deploy.yml` compila y publica en `https://tobias104.github.io/clash-royale-tournament/`.
+## Secciones del sitio
+Torneo actual (bracket con zoom y cuenta regresiva) · Reglas (con bracket de ejemplo y comparación con la CRL 2026) · Historial (torneos finalizados y estadísticas acumuladas) · Perfil (país, zona horaria, Player Tag) · Panel (personal).
 
-## Uso
-- Entrá a `/#admin`, creá tu cuenta con el correo del dueño y confirmá el correo.
-- Cargá los 8 jugadores (puestos 1–2 = llave A, 3–4 = B, 5–6 = C, 7–8 = D; fila vacía = pase libre), elegí el formato y tocá **Iniciar torneo**.
-- Los jugadores se enfrentan en batallas amistosas 1v1 dentro de cada llave: la función detecta las batallas posteriores al inicio, cuenta victorias y avanza el bracket en vivo.
-- Para corregir algo, hacé clic en la llave → **Corregir resultado**. El dueño agrega otros administradores desde el panel (deben crear su cuenta con ese correo).
+## Aspecto
+El bracket sigue el diseño de la primera página del PDF. Al tocar un enfrentamiento la cámara se acerca a su rama y se abre una vista de dos mitades enfrentadas con los datos de cada jugador (país, clan y logo cargados por la organización; trofeos, liga, últimas 5 batallas, insignias y mazo desde la API oficial). El fondo es fijo y animado; todo respeta la preferencia de "reducir movimiento" del sistema. Para el escudo del torneo de fondo, guardá la imagen como `public/logo.png`.
 
-## Límites del plan gratis
-Supabase Free pausa el proyecto tras 7 días sin actividad; el cron cada minuto suele evitarlo, pero si el torneo termina conviene detenerlo (`select cron.unschedule('sync-torneo');`).
+## Cómo se juega una serie
+Cada enfrentamiento es un BO3 o BO5 de batallas amistosas 1v1. Partida 1: invita el de arriba; 2: el de abajo; 3: el ganador de la 1; 4: el rival del que invitó en la 3; 5: otra vez el ganador de la 1.
+Plazos: 5 min para enviar la invitación y 5 min para aceptarla; quien no cumple pierde esa partida (no la serie). `sync` detecta las batallas de la API; si una aparece fuera de plazo queda marcada para revisión.
+La API no informa cuándo se envía ni se acepta una invitación: esos horarios los registra el personal desde la ventana del enfrentamiento.
+
+## Roles
+Dueño: todo y los roles. Administrador: resultados, participantes, torneos. Organizador: crea torneos y carga participantes.
+Moderador: solo lectura del personal y del registro de cambios. Los permisos se aplican en la base de datos y en las funciones, no solo en la pantalla.

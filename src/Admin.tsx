@@ -1,13 +1,17 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { sb } from './supabase';
+import Login from './Login';
 import type { AdminState } from './hooks';
-import type { Participant, Role, Tournament } from './types';
+import type { MatchDef } from './lib';
+import { COUNTRIES, flagOf, fmtDate } from './countries';
+import { useTz } from './prefs';
+import type { Participant, Role, ScheduleRow, Tournament } from './types';
 
 const TAG = /^#?[0-9A-Za-z]{3,15}$/;
 const norm = (t: string) => '#' + t.trim().toUpperCase().replace(/^#/, '');
-interface Row { name: string; tag: string; clan: string }
-const blankRow = (): Row => ({ name: '', tag: '', clan: '' });
+interface Row { name: string; tag: string; clan: string; country: string; logo: string }
+const blankRow = (): Row => ({ name: '', tag: '', clan: '', country: '', logo: '' });
 const ROLES: { v: Role; t: string }[] = [
   { v: 'admin', t: 'Administrador' },
   { v: 'organizer', t: 'Organizador' },
@@ -15,42 +19,24 @@ const ROLES: { v: Role; t: string }[] = [
 ];
 const roleName = (r: string) => (r === 'owner' ? 'Dueño' : ROLES.find((x) => x.v === r)?.t ?? r);
 
-function Login() {
-  const [email, setEmail] = useState('');
-  const [pw, setPw] = useState('');
-  const [msg, setMsg] = useState('');
-
-  async function go(kind: 'in' | 'up', e?: FormEvent) {
-    e?.preventDefault();
-    const { error } =
-      kind === 'in'
-        ? await sb.auth.signInWithPassword({ email: email.trim(), password: pw })
-        : await sb.auth.signUp({ email: email.trim(), password: pw });
-    setMsg(error ? error.message : kind === 'up' ? 'Cuenta creada. Confirmá tu correo y después ingresá.' : '');
-  }
-
-  return (
-    <form className="card" onSubmit={(e) => void go('in', e)}>
-      <h2>Ingresar</h2>
-      <label>Correo <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} /></label>
-      <label>Contraseña <input type="password" required minLength={6} value={pw} onChange={(e) => setPw(e.target.value)} /></label>
-      <div className="row">
-        <button type="submit">Ingresar</button>
-        <button type="button" className="ghost" onClick={() => void go('up')}>Crear cuenta</button>
-      </div>
-      {msg && <p className="mut">{msg}</p>}
-    </form>
-  );
-}
-
 interface Props {
   auth: AdminState;
   t: Tournament | null;
   participants: Participant[];
+  schedule: ScheduleRow[];
+  defs: MatchDef[];
   reload: () => Promise<void>;
 }
 
-export default function Admin({ auth, t, participants, reload }: Props) {
+const toLocalInput = (iso: string | null) => {
+  if (!iso) return '';
+  const d = new Date(iso);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+};
+
+export default function Admin({ auth, t, participants, schedule, defs, reload }: Props) {
+  const tz = useTz();
   const size = t?.size ?? 8;
   const [rows, setRows] = useState<Row[]>(() => Array.from({ length: size }, blankRow));
   const [newName, setNewName] = useState('Torneo Clash Royale');
@@ -60,11 +46,14 @@ export default function Admin({ auth, t, participants, reload }: Props) {
   const [newRole, setNewRole] = useState<Role>('admin');
   const [log, setLog] = useState<{ id: number; at: string; actor: string; action: string; table_name: string; row_key: string | null }[]>([]);
   const [msg, setMsg] = useState('');
+  const [start, setStart] = useState('');
+
+  useEffect(() => { setStart(toLocalInput(t?.planned_start ?? null)); }, [t?.planned_start, t?.id]);
 
   useEffect(() => {
     setRows(Array.from({ length: size }, (_, i) => {
       const p = participants.find((q) => q.slot === i);
-      return p ? { name: p.display_name, tag: p.player_tag, clan: p.clan_name ?? '' } : blankRow();
+      return p ? { name: p.display_name, tag: p.player_tag, clan: p.clan_name ?? '', country: p.country ?? '', logo: p.clan_logo_url ?? '' } : blankRow();
     }));
   }, [participants, size, t?.id]);
 
@@ -105,10 +94,22 @@ export default function Admin({ auth, t, participants, reload }: Props) {
     await reload(); await loadLog();
   }
 
+  async function uploadLogo(i: number, file: File) {
+    if (!active) return;
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) return fail('El logo tiene que ser PNG, JPG o WEBP.');
+    if (file.size > 1_000_000) return fail('El logo pesa más de 1 MB.');
+    const ext = file.type === 'image/png' ? 'png' : file.type === 'image/webp' ? 'webp' : 'jpg';
+    const path = `${active.id}/${i + 1}-${Date.now()}.${ext}`;
+    const { error } = await sb.storage.from('clan-logos').upload(path, file, { contentType: file.type, upsert: false });
+    if (error) return fail(error.message);
+    setRow(i, 'logo', sb.storage.from('clan-logos').getPublicUrl(path).data.publicUrl);
+    setMsg('Logo subido: tocá "Guardar participantes" para confirmarlo.');
+  }
+
   async function saveParticipants() {
     if (!active) return;
     setMsg('');
-    const upserts: { tournament_id: string; slot: number; display_name: string; player_tag: string; clan_name: string | null }[] = [];
+    const upserts: { tournament_id: string; slot: number; display_name: string; player_tag: string; clan_name: string | null; country: string | null; clan_logo_url: string | null }[] = [];
     const seen = new Set<string>();
     const empties: number[] = [];
     for (let i = 0; i < size; i++) {
@@ -118,7 +119,7 @@ export default function Admin({ auth, t, participants, reload }: Props) {
       const tag = norm(r.tag);
       if (seen.has(tag)) return fail(`El Player Tag ${tag} está repetido.`);
       seen.add(tag);
-      upserts.push({ tournament_id: active.id, slot: i, display_name: r.name.trim(), player_tag: tag, clan_name: r.clan.trim() || null });
+      upserts.push({ tournament_id: active.id, slot: i, display_name: r.name.trim(), player_tag: tag, clan_name: r.clan.trim() || null, country: r.country || null, clan_logo_url: r.logo || null });
     }
     if (draft) {
       for (const i of empties) {
@@ -150,6 +151,44 @@ export default function Admin({ auth, t, participants, reload }: Props) {
     if (error) return fail(error.message);
     setMsg('Borrador eliminado.');
     await reload(); await loadLog();
+  }
+  async function callFn(name: string, body: Record<string, unknown>): Promise<boolean> {
+    const { data, error } = await sb.functions.invoke<{ ok?: boolean; error?: string; needs_confirm?: boolean; message?: string }>(name, { body });
+    if (error || !data) { setMsg('No se pudo contactar con el servidor.'); return false; }
+    if (data.needs_confirm) {
+      if (window.confirm(`${data.message ?? ''} ¿Querés continuar?`)) return callFn(name, { ...body, confirm: true });
+      return false;
+    }
+    if (data.error) { setMsg(data.error); return false; }
+    return true;
+  }
+  async function generateSchedule() {
+    if (!active) return;
+    if (!start) return fail('Elegí primero la fecha y hora de inicio.');
+    if (await callFn('schedule', { tournament_id: active.id, action: 'generate', planned_start: new Date(start).toISOString() })) {
+      setMsg('Calendario generado.');
+      await reload(); await loadLog();
+    }
+  }
+  async function publishSchedule() {
+    if (!active) return;
+    if (await callFn('schedule', { tournament_id: active.id, action: 'publish' })) {
+      setMsg('Calendario publicado: desde ahora solo cambia con una reprogramación registrada.');
+      await reload(); await loadLog();
+    }
+  }
+  async function reschedule(matchId: string) {
+    if (!active) return;
+    const v = window.prompt('Nueva fecha y hora, en tu hora local (por ejemplo 2026-12-05 21:30)');
+    if (!v) return;
+    const d = new Date(v.trim().replace(' ', 'T'));
+    if (Number.isNaN(d.getTime())) return fail('Fecha inválida.');
+    const reason = window.prompt('Motivo de la reprogramación');
+    if (!reason) return;
+    if (await callFn('schedule', { tournament_id: active.id, action: 'reschedule', match_id: matchId, scheduled_at: d.toISOString(), reason })) {
+      setMsg('Partido reprogramado.');
+      await reload(); await loadLog();
+    }
   }
   async function syncNow() {
     setMsg('Sincronizando…');
@@ -213,6 +252,17 @@ export default function Admin({ auth, t, participants, reload }: Props) {
                 <input placeholder="Nombre visible" value={r.name} disabled={locked} onChange={(e) => setRow(i, 'name', e.target.value)} />
                 <input placeholder="#TAG" value={r.tag} disabled={locked} onChange={(e) => setRow(i, 'tag', e.target.value)} />
                 <input placeholder="Clan (opcional)" value={r.clan} disabled={locked} onChange={(e) => setRow(i, 'clan', e.target.value)} />
+                <select value={r.country} disabled={locked} onChange={(e) => setRow(i, 'country', e.target.value)} aria-label="País">
+                  <option value="">País</option>
+                  {COUNTRIES.map((c) => <option key={c.code} value={c.code}>{flagOf(c.code)} {c.name}</option>)}
+                </select>
+                <span className="logoup">
+                  {r.logo && <img src={r.logo} alt="Logo del clan" />}
+                  <label className="file">{r.logo ? 'Cambiar' : 'Logo del clan'}
+                    <input type="file" accept="image/png,image/jpeg,image/webp" disabled={locked} onChange={(e) => { const f = e.target.files?.[0]; if (f) void uploadLogo(i, f); e.target.value = ''; }} />
+                  </label>
+                  {r.logo && !locked && <button type="button" className="ghost" onClick={() => setRow(i, 'logo', '')}>Quitar</button>}
+                </span>
               </div>
             );
           })}
@@ -228,6 +278,41 @@ export default function Admin({ auth, t, participants, reload }: Props) {
             {live && auth.canOrganize && <button className="ghost" onClick={() => void syncNow()}>Sincronizar ahora</button>}
           </div>
           {live && <p className="mut">Los resultados se cargan o se corrigen con un clic en el enfrentamiento del bracket.</p>}
+        </section>
+      )}
+
+      {active && auth.canOrganize && (
+        <section className="card">
+          <h3>Calendario</h3>
+          <p className="mut">Se arma solo a partir de la fecha de inicio: lo que puede jugarse a la vez empieza a la misma hora y cada partido espera a sus rivales (peor caso: 30 min un BO3, 50 min un BO5).</p>
+          <div className="row">
+            <label className="inl">Inicio previsto (tu hora local)
+              <input type="datetime-local" value={start} disabled={!!active.schedule_published_at} onChange={(e) => setStart(e.target.value)} />
+            </label>
+            <button onClick={() => void generateSchedule()}>{schedule.length ? 'Regenerar calendario' : 'Generar calendario'}</button>
+            {schedule.length > 0 && !active.schedule_published_at && <button onClick={() => void publishSchedule()}>Publicar calendario</button>}
+          </div>
+          {active.schedule_published_at && <p className="mut">Publicado el {fmtDate(active.schedule_published_at, tz)}. Cualquier cambio queda registrado con su motivo.</p>}
+          {schedule.length > 0 && (
+            <div className="tblwrap">
+              <table className="tbl">
+                <thead><tr><th>Partido</th><th>Formato</th><th>Comienza</th><th /></tr></thead>
+                <tbody>
+                  {[...schedule].sort((x, y) => Date.parse(x.scheduled_at) - Date.parse(y.scheduled_at)).map((s) => {
+                    const d = defs.find((x) => x.id === s.match_id);
+                    return (
+                      <tr key={s.match_id}>
+                        <td>{d?.label ?? s.match_id}{s.conditional ? ' (si hace falta)' : ''}</td>
+                        <td>BO{d?.bestOf}</td>
+                        <td>{fmtDate(s.scheduled_at, tz)}</td>
+                        <td>{auth.canAdmin && active.schedule_published_at && <button className="ghost" onClick={() => void reschedule(s.match_id)}>Reprogramar</button>}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
         </section>
       )}
 
@@ -267,7 +352,7 @@ export default function Admin({ auth, t, participants, reload }: Props) {
             <tbody>
               {log.map((l) => (
                 <tr key={l.id}>
-                  <td>{new Date(l.at).toLocaleString()}</td><td>{l.actor}</td><td>{l.action}</td><td>{l.table_name}</td><td>{l.row_key ?? ''}</td>
+                  <td>{fmtDate(l.at, tz)}</td><td>{l.actor}</td><td>{l.action}</td><td>{l.table_name}</td><td>{l.row_key ?? ''}</td>
                 </tr>
               ))}
             </tbody>

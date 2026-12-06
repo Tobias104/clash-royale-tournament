@@ -1,3 +1,5 @@
+import type { Game } from '../supabase/functions/_shared/series.ts';
+
 export type Role = 'owner' | 'admin' | 'organizer' | 'moderator';
 export interface Tournament {
   id: string;
@@ -11,6 +13,8 @@ export interface Tournament {
   champion_id: string | null;
   runner_up_id: string | null;
   created_at: string;
+  planned_start: string | null;
+  schedule_published_at: string | null;
 }
 export interface Participant {
   id: string;
@@ -19,4 +23,9 @@ export interface Participant {
   display_name: string;
   player_tag: string;
   clan_name: string | null;
+  country: string | null;
+  clan_logo_url: string | null;
 }
+
+export type GameRow = Game & { tournament_id: string; match_id: string };
+export interface ScheduleRow { tournament_id: string; match_id: string; scheduled_at: string; conditional: boolean }

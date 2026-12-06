@@ -1,6 +1,17 @@
 -- Etapa 1: torneos con historial, participantes, resultados, roles y auditoría.
 -- Ejecutar completo en Supabase > SQL Editor. No borra las tablas anteriores (quedan sin usar).
 
+
+-- ===== Limpieza (permite volver a ejecutar este script sin errores) =====
+drop table if exists public.match_results, public.participants, public.tournaments, public.audit_log, public.staff cascade;
+drop function if exists public.fn_guard_tournament();
+drop function if exists public.fn_guard_participant();
+drop function if exists public.fn_audit();
+drop function if exists public.fn_role();
+drop function if exists public.fn_is_staff();
+drop function if exists public.fn_can_admin();
+drop function if exists public.fn_can_organize();
+
 -- ===== Roles del personal =====
 create table public.staff (
   email text primary key check (email = lower(email)),
@@ -11,19 +22,19 @@ insert into public.staff (email, role)
 select email, 'owner' from public.admins where is_owner
 on conflict do nothing;
 
-create function public.fn_role() returns text language sql stable security definer set search_path = public as $$
+create or replace function public.fn_role() returns text language sql stable security definer set search_path = public as $$
   select role from public.staff where email = lower(coalesce(auth.jwt() ->> 'email', ''));
 $$;
-create function public.fn_is_staff() returns boolean language sql stable security definer set search_path = public as $$
+create or replace function public.fn_is_staff() returns boolean language sql stable security definer set search_path = public as $$
   select public.fn_role() is not null;
 $$;
-create function public.fn_can_admin() returns boolean language sql stable security definer set search_path = public as $$
+create or replace function public.fn_can_admin() returns boolean language sql stable security definer set search_path = public as $$
   select coalesce(public.fn_role() in ('owner', 'admin'), false);
 $$;
-create function public.fn_can_organize() returns boolean language sql stable security definer set search_path = public as $$
+create or replace function public.fn_can_organize() returns boolean language sql stable security definer set search_path = public as $$
   select coalesce(public.fn_role() in ('owner', 'admin', 'organizer'), false);
 $$;
-create function public.fn_is_owner() returns boolean language sql stable security definer set search_path = public as $$
+create or replace function public.fn_is_owner() returns boolean language sql stable security definer set search_path = public as $$
   select coalesce(public.fn_role() = 'owner', false);
 $$;
 
@@ -79,7 +90,7 @@ create table public.audit_log (
 );
 
 -- ===== Controles de integridad =====
-create function public.fn_guard_tournament() returns trigger language plpgsql security definer set search_path = public as $$
+create or replace function public.fn_guard_tournament() returns trigger language plpgsql security definer set search_path = public as $$
 declare n int;
 begin
   if coalesce(auth.role(), '') not in ('anon', 'authenticated') then -- funciones del servidor y editor SQL
@@ -113,7 +124,7 @@ end $$;
 create trigger guard_tournament before insert or update or delete on public.tournaments
   for each row execute function public.fn_guard_tournament();
 
-create function public.fn_guard_participant() returns trigger language plpgsql security definer set search_path = public as $$
+create or replace function public.fn_guard_participant() returns trigger language plpgsql security definer set search_path = public as $$
 declare t public.tournaments;
 begin
   if coalesce(auth.role(), '') not in ('anon', 'authenticated') then
@@ -138,7 +149,7 @@ create trigger guard_participant before insert or update or delete on public.par
   for each row execute function public.fn_guard_participant();
 
 -- ===== Auditoría automática (quién, qué, cuándo, valor anterior y nuevo) =====
-create function public.fn_audit() returns trigger language plpgsql security definer set search_path = public as $$
+create or replace function public.fn_audit() returns trigger language plpgsql security definer set search_path = public as $$
 declare who text := coalesce(auth.jwt() ->> 'email', 'sistema');
 begin
   if tg_op = 'DELETE' then
@@ -186,3 +197,13 @@ create policy "ver auditoria" on public.audit_log for select using (public.fn_is
 
 -- Tiempo real
 alter publication supabase_realtime add table public.tournaments, public.participants, public.match_results;
+
+-- ===== Permisos de acceso a las tablas (Supabase nuevo no los da solo) =====
+grant usage on schema public to anon, authenticated, service_role;
+grant select on public.tournaments, public.participants, public.match_results to anon, authenticated;
+grant insert, update, delete on public.tournaments, public.participants to authenticated;
+grant select, insert, update, delete on public.staff to authenticated;
+grant select on public.audit_log to authenticated;
+grant all on all tables in schema public to service_role;
+grant usage, select on all sequences in schema public to authenticated, service_role;
+grant execute on all functions in schema public to anon, authenticated, service_role;

@@ -2,6 +2,8 @@ import { BYE } from '../supabase/functions/_shared/engine.ts';
 import type { MatchDef, Slot, Src } from '../supabase/functions/_shared/engine.ts';
 
 export * from '../supabase/functions/_shared/engine.ts';
+export * from '../supabase/functions/_shared/series.ts';
+export * from '../supabase/functions/_shared/schedule.ts';
 
 /** Texto de un lugar del bracket: jugador, pase libre o "Ganador/Perdedor de ...". */
 export function slotText(slot: Slot, src: Src, names: Map<string, string>, defs: MatchDef[]): string {

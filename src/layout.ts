@@ -177,3 +177,17 @@ export function buildLayout(size: Size): Layout {
   cache.set(size, out);
   return out;
 }
+
+/** Zona del lienzo que abarca un enfrentamiento (sus dos jugadores y la caja de su resultado), para acercar la vista. */
+export function focusBox(L: Layout, matchId: string): { keys: string[]; x: number; y: number; w: number; h: number } | null {
+  const id = matchId === 'GF2' ? 'GF1' : matchId;
+  const d = L.defs.find((x) => x.id === id);
+  if (!d) return null;
+  const lastL = L.defs.filter((x) => x.bracket === 'L').slice(-1)[0].id;
+  const keys = [refKey(d.a), refKey(d.b), id === 'GF1' ? 'champ' : id === lastL ? `win:${id}#2` : `win:${id}`];
+  const ps = keys.map((k) => L.pills.find((p) => p.key === k)).filter((p): p is PillL => !!p);
+  if (!ps.length) return null;
+  const x = Math.min(...ps.map((p) => p.x));
+  const y = Math.min(...ps.map((p) => p.y));
+  return { keys, x, y, w: Math.max(...ps.map((p) => p.x + p.w)) - x, h: Math.max(...ps.map((p) => p.y + p.h)) - y };
+}
