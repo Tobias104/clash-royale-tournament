@@ -53,17 +53,18 @@ export default function RulesPage() {
         <li>Enviada la invitación, el rival tiene <b>5 minutos</b> para aceptarla. Si no lo hace, <b>pierde esa partida</b>.</li>
         <li>La ausencia afecta solo a la partida individual: la serie continúa según las victorias acumuladas. Solo se pierde la serie si esas victorias ya la deciden.</li>
         <li>Los 5 minutos para jugar son una estimación para armar el calendario; el juego no permite imponer ese límite técnicamente.</li>
+        <li>Estos plazos los controla la organización: la derrota por ausencia la declara un administrador, nunca se aplica sola.</li>
       </ul>
       <h4>Batallas iniciadas</h4>
       <ul>
         <li>Una vez aceptada y comenzada una batalla, <b>su resultado es válido</b>. No se admiten anulaciones por arrepentimiento, excusas posteriores ni acuerdos informales entre jugadores, aunque ambos digan que no debería contar.</li>
         <li>Solo la organización puede intervenir ante una imposibilidad técnica o reglamentaria real, con un motivo y quedando registrado.</li>
-        <li>Si una batalla terminara en empate real, no cuenta como partida jugada y se repite (criterio del sistema, inspirado en la CRL).</li>
+        <li>Si una batalla terminara en empate real, no cuenta como partida jugada y se repite (criterio inspirado en la CRL).</li>
       </ul>
       <h4>Cómo se registran los resultados y se define el campeón</h4>
       <ul>
-        <li>El sistema revisa las batallas entre los dos jugadores de cada llave en la API oficial de Clash Royale y toma su resultado. Los horarios de envío y aceptación de las invitaciones los registra la organización, porque la API no los informa.</li>
-        <li>Si algo es dudoso (por ejemplo una batalla fuera de plazo), queda marcado para que lo revise un administrador. Todo cambio manual queda registrado con quién, cuándo y por qué.</li>
+        <li>Los resultados los cargan <b>a mano</b>, partida por partida, los administradores y los colaboradores que designa el dueño. Nada se decide solo.</li>
+        <li>Todo queda registrado con quién, cuándo y por qué, y un error se corrige deshaciendo la última partida.</li>
         <li>El campeón es quien gana la Gran Final o, si hace falta, el Reset.</li>
       </ul>
 

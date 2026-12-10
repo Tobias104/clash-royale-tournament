@@ -4,7 +4,7 @@ import Ambient from './Ambient';
 import BracketView from './BracketView';
 import { Celebration, ChampionBar } from './Celebration';
 import Countdown from './Countdown';
-import { browserZone, COUNTRIES, flagOf } from './countries';
+import { browserZone, COUNTRIES } from './countries';
 import HistoryPage from './HistoryPage';
 import { useAdmin, useData, useHash, useHistory, useProfile } from './hooks';
 import { buildBracket, isReal, resolve, standings, withBestOf } from './lib';
@@ -14,6 +14,7 @@ import Nav, { pageOf } from './Nav';
 import ProfilePage from './ProfilePage';
 import { TzContext } from './prefs';
 import RulesPage from './RulesPage';
+import { ToastProvider } from './ui';
 import type { Participant } from './types';
 
 export default function App() {
@@ -44,7 +45,7 @@ export default function App() {
   const champ = isReal(champId) ? parts.get(champId) : undefined;
   const champInfo = champ && t ? {
     name: champ.display_name, clan: champ.clan_name, logo: champ.clan_logo_url, tournament: t.name,
-    flag: champ.country ? flagOf(champ.country) : '', country: COUNTRIES.find((c) => c.code === champ.country)?.name ?? null,
+    countryCode: champ.country, country: COUNTRIES.find((c) => c.code === champ.country)?.name ?? null,
   } : null;
   // La celebración se abre sola la primera vez que se ve un torneo terminado; la barra del campeón queda hasta que empiece otro torneo.
   useEffect(() => {
@@ -59,6 +60,7 @@ export default function App() {
   const status = !t ? 'Sin torneo' : t.status === 'draft' ? 'Por comenzar' : t.status === 'live' ? 'En curso' : 'Finalizado';
 
   return (
+    <ToastProvider>
     <TzContext.Provider value={tz}>
       <Ambient />
       <div className="app">
@@ -85,5 +87,6 @@ export default function App() {
         )}
       </div>
     </TzContext.Provider>
+    </ToastProvider>
   );
 }

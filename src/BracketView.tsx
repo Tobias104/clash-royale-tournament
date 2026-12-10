@@ -37,7 +37,23 @@ export default function BracketView({ size, state, slots, names, hasPlayers, emb
   const R = 2 * (k - 1);
   const down = useRef<[number, number] | null>(null);
   const wrapRef = useRef<ReactZoomPanPinchRef | null>(null);
-  const fit = Math.min(window.innerWidth / L.w, (window.innerHeight * (embedded ? 0.62 : 1)) / L.h) * 0.96;
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const [box, setBox] = useState({ w: window.innerWidth, h: window.innerHeight });
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const measure = () => setBox({ w: el.clientWidth || window.innerWidth, h: el.clientHeight || window.innerHeight });
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  // El bracket ocupa lo máximo posible del espacio disponible (sus bordes casi tocan los de la pantalla) y no se puede alejar más que eso
+  const fit = Math.max(0.05, Math.min(box.w / L.w, box.h / L.h) * 0.985);
+  useEffect(() => {
+    const id = window.setTimeout(() => wrapRef.current?.centerView(fit, 0), 30);
+    return () => window.clearTimeout(id);
+  }, [fit]);
   const [intro, setIntro] = useState(true);
   const [hint, setHint] = useState(true);
   const [focus, setFocus] = useState<string | null>(null);
@@ -94,15 +110,16 @@ export default function BracketView({ size, state, slots, names, hasPlayers, emb
   const gf = focusBox(L, 'GF1');
 
   return (
-    <div className={'stage' + (embedded ? ' embedded' : '')}>
+    <div className={'stage' + (embedded ? ' embedded' : '')} ref={stageRef}>
       <TransformWrapper
         key={size}
         ref={wrapRef}
         initialScale={fit}
-        minScale={fit * 0.5}
+        minScale={fit}
         maxScale={4}
         centerOnInit
-        limitToBounds={false}
+        limitToBounds
+        centerZoomedOut
         doubleClick={{ disabled: true }}
         wheel={{ step: 0.15 }}
         zoomAnimation={{ animationTime: 280, animationType: 'easeOutCubic' }}

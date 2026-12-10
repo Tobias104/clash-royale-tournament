@@ -39,3 +39,12 @@ export function fmtDate(iso: string | null | undefined, tz: string, long = false
     return new Date(iso).toISOString();
   }
 }
+
+/** Imagen de la bandera (los emojis de bandera no se ven en Windows). */
+export const flagUrl = (code: string, w: 20 | 40 | 80 | 160 = 40): string => `https://flagcdn.com/w${w}/${code.toLowerCase()}.png`;
+
+/** País que corresponde a una zona horaria (para sugerirlo al armar el perfil). */
+export function countryFromZone(zone: string): string | null {
+  if (zone.startsWith('America/Argentina/') || zone === 'America/Buenos_Aires') return 'AR';
+  return COUNTRIES.find((c) => c.zones.includes(zone))?.code ?? null;
+}

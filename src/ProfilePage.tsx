@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
-import { COUNTRIES, browserZone, flagOf } from './countries';
+import { COUNTRIES, browserZone, countryFromZone } from './countries';
 import type { HistoryData, Profile } from './hooks';
 import Login from './Login';
 import { sb } from './supabase';
+import { Btn, CountrySelect, Flag } from './ui';
 import { aggregate } from './stats';
 import type { TItem } from './stats';
 
@@ -24,7 +25,7 @@ export default function ProfilePage({ email, profile, save, history }: Props) {
 
   useEffect(() => {
     if (!profile) return;
-    setCountry(profile.country ?? '');
+    setCountry(profile.country ?? countryFromZone(profile.timezone ?? detected) ?? '');
     setZone(profile.timezone ?? detected);
     setTag(profile.player_tag ?? '');
   }, [profile, detected]);
@@ -45,22 +46,21 @@ export default function ProfilePage({ email, profile, save, history }: Props) {
 
   if (!email) return <div className="page"><p className="mut">Para ver y editar tu perfil, ingresá o creá tu cuenta. Crear una cuenta no te inscribe en ningún torneo: eso lo hace la organización.</p><Login /></div>;
 
-  async function submit() {
-    if (tag.trim() && !TAG.test(tag.trim())) return setMsg('El Player Tag no es válido.');
+  async function submit(): Promise<boolean> {
+    if (tag.trim() && !TAG.test(tag.trim())) { setMsg('El Player Tag no es válido.'); return false; }
     const r = await save({ country: country || null, timezone: zone || null, player_tag: tag.trim() ? '#' + tag.trim().toUpperCase().replace(/^#/, '') : null });
     setMsg(r || 'Perfil guardado.');
+    return !r;
   }
 
   return (
     <div className="page">
-      <div className="row between"><h2>Mi perfil</h2><button className="ghost" onClick={() => void sb.auth.signOut()}>Salir ({email})</button></div>
+      <div className="row between"><h2>Mi perfil</h2><Btn variant="ghost" onClick={() => sb.auth.signOut()}>Salir ({email})</Btn></div>
       <section className="card">
         <label>País
-          <select value={country} onChange={(e) => { setCountry(e.target.value); const c = COUNTRIES.find((x) => x.code === e.target.value); if (c && !c.zones.includes(zone)) setZone(c.zones[0]); }}>
-            <option value="">— Elegir —</option>
-            {COUNTRIES.map((c) => <option key={c.code} value={c.code}>{flagOf(c.code)} {c.name}</option>)}
-          </select>
+          <CountrySelect value={country} onChange={(c) => { setCountry(c); const cc = COUNTRIES.find((x) => x.code === c); if (cc && !cc.zones.includes(zone)) setZone(cc.zones[0]); }} />
         </label>
+        {!profile?.country && countryFromZone(detected) && <p className="mut">Detectamos tu zona horaria ({detected}) y te sugerimos <Flag code={countryFromZone(detected) as string} size={18} /> {COUNTRIES.find((c) => c.code === countryFromZone(detected))?.name}. Confirmalo guardando el perfil.</p>}
         <label>Zona horaria
           <select value={zone} onChange={(e) => setZone(e.target.value)}>
             {zones.map((z) => <option key={z} value={z}>{z}{z === detected ? ' (detectada en tu navegador)' : ''}</option>)}
@@ -70,7 +70,7 @@ export default function ProfilePage({ email, profile, save, history }: Props) {
         <label>Mi Player Tag de Clash Royale (opcional)
           <input value={tag} placeholder="#TAG" onChange={(e) => setTag(e.target.value)} />
         </label>
-        <button onClick={() => void submit()}>Guardar</button>
+        <Btn onClick={submit}>Guardar</Btn>
         {msg && <p className="mut">{msg}</p>}
       </section>
       <section className="card">

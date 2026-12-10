@@ -60,7 +60,7 @@ export function recordWinner(g: Game, winner: string, at: string, note: string |
   return { ...g, winner, status: 'played', decided_at: at, source: 'manual', note };
 }
 
-export interface AdvanceIn { bestOf: BestOf; a: string; b: string; games: Game[]; firstReadyAt: string; now: string; battles?: BattleEv[] }
+export interface AdvanceIn { bestOf: BestOf; a: string; b: string; games: Game[]; firstReadyAt: string; now: string; battles?: BattleEv[]; autoForfeit?: boolean }
 export interface AdvanceOut {
   games: Game[];
   decided: { winner: string; score_a: number; score_b: number; decided_at: string } | null;
@@ -100,7 +100,7 @@ export function advance(p: AdvanceIn): AdvanceOut {
       continue;
     }
     const dl = deadlineOf(last);
-    if (dl !== null && now > dl) {
+    if (p.autoForfeit !== false && dl !== null && now > dl) { // con autoForfeit en false (modo manual) los plazos solo se informan
       const invitee = last.inviter === p.a ? p.b : p.a;
       Object.assign(last, last.status === 'pending' ? lose(last, invitee, 'forfeit_invite', dl) : lose(last, last.inviter, 'forfeit_accept', dl));
       continue;
@@ -113,4 +113,13 @@ export function advance(p: AdvanceIn): AdvanceOut {
     ? { winner: st.winner === 'a' ? p.a : p.b, score_a: st.wa, score_b: st.wb, decided_at: lastDone.decided_at as string }
     : null;
   return { games, decided };
+}
+
+/** Derrota por ausencia declarada a mano por la organización (nunca ocurre sola en el modo manual). */
+export function manualForfeit(g: Game, a: string, b: string, loser: string, kind: 'invite' | 'accept', at: string): { game: Game; error?: string } {
+  if (g.winner) return { game: g, error: 'La partida ya terminó.' };
+  if (loser !== a && loser !== b) return { game: g, error: 'Jugador inválido.' };
+  const t = toMs(at);
+  if (Number.isNaN(t)) return { game: g, error: 'Hora inválida.' };
+  return { game: { ...g, winner: loser === a ? b : a, status: kind === 'invite' ? 'forfeit_invite' : 'forfeit_accept', decided_at: at, source: 'manual' } };
 }

@@ -27,7 +27,7 @@ export async function staffOf(sb: Client, req: Request): Promise<{ email: string
 export interface Part { id: string; slot: number; display_name: string; player_tag: string }
 export type GameRow = Game & { tournament_id: string; match_id: string };
 export interface Ctx {
-  t: { id: string; size: number; status: string; start_at: string | null; planned_start: string | null; schedule_published_at: string | null; bo_overrides: Record<string, unknown> };
+  t: { id: string; size: number; status: string; start_at: string | null; planned_start: string | null; schedule_published_at: string | null; bo_overrides: Record<string, unknown>; est_bo3_min: number; est_bo5_min: number };
   parts: Part[];
   rows: (Result & { decided_at: string })[];
   games: GameRow[];
@@ -113,4 +113,17 @@ export async function finalize(sb: Client, ctx: Ctx): Promise<boolean> {
     status: 'finished', champion_id: champion, runner_up_id: isReal(runnerUp) ? runnerUp : null, finished_at: new Date().toISOString(),
   }).eq('id', ctx.t.id);
   return !error;
+}
+
+/** Partidos que dependen (directa o indirectamente) de otro y ya tienen resultado. */
+export function dependentsWithResult(ctx: Ctx, matchId: string): string[] {
+  const dep = new Set<string>([matchId]);
+  for (let moved = true; moved;) {
+    moved = false;
+    for (const d of ctx.defs) {
+      if (dep.has(d.id)) continue;
+      if ([d.a, d.b].some((s) => ('win' in s && dep.has(s.win)) || ('lose' in s && dep.has(s.lose)) || ('same' in s && dep.has(s.same)))) { dep.add(d.id); moved = true; }
+    }
+  }
+  return [...dep].filter((id) => id !== matchId && ctx.state[id]?.result);
 }

@@ -225,7 +225,7 @@ export function feeders(def: MatchDef): string[] {
   return out;
 }
 
-// ===== Series y plazos =====
+// ===== Series =====
 // Reglas de una serie (BO3/BO5) jugada con batallas amistosas 1 vs 1: invitaciones, plazos, ausencias y resultado.
 // Código puro y probado: lo usan las funciones del servidor y el sitio.
 
@@ -286,7 +286,7 @@ export function recordWinner(g: Game, winner: string, at: string, note: string |
   return { ...g, winner, status: 'played', decided_at: at, source: 'manual', note };
 }
 
-export interface AdvanceIn { bestOf: BestOf; a: string; b: string; games: Game[]; firstReadyAt: string; now: string; battles?: BattleEv[] }
+export interface AdvanceIn { bestOf: BestOf; a: string; b: string; games: Game[]; firstReadyAt: string; now: string; battles?: BattleEv[]; autoForfeit?: boolean }
 export interface AdvanceOut {
   games: Game[];
   decided: { winner: string; score_a: number; score_b: number; decided_at: string } | null;
@@ -326,7 +326,7 @@ export function advance(p: AdvanceIn): AdvanceOut {
       continue;
     }
     const dl = deadlineOf(last);
-    if (dl !== null && now > dl) {
+    if (p.autoForfeit !== false && dl !== null && now > dl) { // con autoForfeit en false (modo manual) los plazos solo se informan
       const invitee = last.inviter === p.a ? p.b : p.a;
       Object.assign(last, last.status === 'pending' ? lose(last, invitee, 'forfeit_invite', dl) : lose(last, last.inviter, 'forfeit_accept', dl));
       continue;
@@ -341,23 +341,44 @@ export function advance(p: AdvanceIn): AdvanceOut {
   return { games, decided };
 }
 
+/** Derrota por ausencia declarada a mano por la organización (nunca ocurre sola en el modo manual). */
+export function manualForfeit(g: Game, a: string, b: string, loser: string, kind: 'invite' | 'accept', at: string): { game: Game; error?: string } {
+  if (g.winner) return { game: g, error: 'La partida ya terminó.' };
+  if (loser !== a && loser !== b) return { game: g, error: 'Jugador inválido.' };
+  const t = toMs(at);
+  if (Number.isNaN(t)) return { game: g, error: 'Hora inválida.' };
+  return { game: { ...g, winner: loser === a ? b : a, status: kind === 'invite' ? 'forfeit_invite' : 'forfeit_accept', decided_at: at, source: 'manual' } };
+}
+
 // ===== Calendario =====
 // Calendario automático: cada partido empieza cuando termina, en el peor caso, todo lo que lo alimenta.
 // Los partidos que pueden jugarse a la vez empiezan a la misma hora.
 
 export const GAME_MINUTES = 10; // 5 min para invitar + 5 min para aceptar, por partida
-export const durationMs = (bestOf: number): number => bestOf * GAME_MINUTES * 60_000; // BO3: 30 min, BO5: 50 min
+// Estimación (en minutos) de lo que dura una serie. Por defecto: BO3 30 min y BO5 50 min; la organización puede cambiarlas.
+export interface Estimates { bo3: number; bo5: number }
+export const DEFAULT_EST: Estimates = { bo3: 30, bo5: 50 };
+export const durationMs = (bestOf: number, est: Estimates = DEFAULT_EST): number => (bestOf === 5 ? est.bo5 : est.bo3) * 60_000;
 
 export interface Planned { start: number; end: number; conditional: boolean }
 
-export function buildSchedule(defs: MatchDef[], startMs: number): Record<string, Planned> {
+export function buildSchedule(defs: MatchDef[], startMs: number, est: Estimates = DEFAULT_EST): Record<string, Planned> {
   const out: Record<string, Planned> = {};
   for (const d of defs) {
     const fs = feeders(d);
     const start = fs.length ? Math.max(...fs.map((f) => out[f].end)) : startMs;
-    out[d.id] = { start, end: start + durationMs(d.bestOf), conditional: d.id === 'GF2' }; // el Reset solo se juega si hace falta
+    out[d.id] = { start, end: start + durationMs(d.bestOf, est), conditional: d.id === 'GF2' }; // el Reset solo se juega si hace falta
   }
   return out;
+}
+
+export interface Tanda { start: number; ids: string[]; conditional: boolean }
+
+/** Agrupa en "tandas" los partidos que empiezan a la misma hora. */
+export function groupTandas(rows: { id: string; start: number; conditional?: boolean }[]): Tanda[] {
+  const by = new Map<number, { id: string; conditional: boolean }[]>();
+  for (const r of rows) by.set(r.start, [...(by.get(r.start) ?? []), { id: r.id, conditional: !!r.conditional }]);
+  return [...by.entries()].sort((x, y) => x[0] - y[0]).map(([start, list]) => ({ start, ids: list.map((x) => x.id), conditional: list.every((x) => x.conditional) }));
 }
 
 // ===== Utilidades del servidor =====
@@ -386,7 +407,7 @@ export async function staffOf(sb: Client, req: Request): Promise<{ email: string
 export interface Part { id: string; slot: number; display_name: string; player_tag: string }
 export type GameRow = Game & { tournament_id: string; match_id: string };
 export interface Ctx {
-  t: { id: string; size: number; status: string; start_at: string | null; planned_start: string | null; schedule_published_at: string | null; bo_overrides: Record<string, unknown> };
+  t: { id: string; size: number; status: string; start_at: string | null; planned_start: string | null; schedule_published_at: string | null; bo_overrides: Record<string, unknown>; est_bo3_min: number; est_bo5_min: number };
   parts: Part[];
   rows: (Result & { decided_at: string })[];
   games: GameRow[];
@@ -474,60 +495,99 @@ export async function finalize(sb: Client, ctx: Ctx): Promise<boolean> {
   return !error;
 }
 
+/** Partidos que dependen (directa o indirectamente) de otro y ya tienen resultado. */
+export function dependentsWithResult(ctx: Ctx, matchId: string): string[] {
+  const dep = new Set<string>([matchId]);
+  for (let moved = true; moved;) {
+    moved = false;
+    for (const d of ctx.defs) {
+      if (dep.has(d.id)) continue;
+      if ([d.a, d.b].some((s) => ('win' in s && dep.has(s.win)) || ('lose' in s && dep.has(s.lose)) || ('same' in s && dep.has(s.same)))) { dep.add(d.id); moved = true; }
+    }
+  }
+  return [...dep].filter((id) => id !== matchId && ctx.state[id]?.result);
+}
+
 // ===== Función game =====
 
-interface Body { tournament_id?: string; match_id?: string; action?: string; at?: string; winner_side?: string; note?: string }
+interface Body { tournament_id?: string; match_id?: string; action?: string; winner_side?: string; loser_side?: string; kind?: string; at?: string; note?: string; confirm_cascade?: boolean }
 
+// Todo es manual: nada se decide solo. Solo administradores y colaboradores cargan el resultado de cada partida.
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });
   try {
     const sb = admin();
     const who = await staffOf(sb, req);
     const b = (await req.json()) as Body;
-    if (!who || !['owner', 'admin', 'organizer'].includes(who.role)) return json({ error: 'No tenés permiso para registrar partidas.' });
-    if (!['invite', 'accept', 'winner'].includes(b.action ?? '')) return json({ error: 'Acción desconocida.' });
-    if (b.action === 'winner' && who.role === 'organizer') return json({ error: 'Solo un administrador puede cargar el ganador de una partida.' });
+    if (!who || !['owner', 'admin'].includes(who.role)) return json({ error: 'Solo los administradores y colaboradores pueden cargar partidas.' });
+    if (!['winner', 'forfeit', 'undo'].includes(b.action ?? '')) return json({ error: 'Acción desconocida.' });
     if (typeof b.tournament_id !== 'string' || typeof b.match_id !== 'string') return json({ error: 'Faltan datos.' });
 
     const ctx = await load(sb, b.tournament_id);
     if (!ctx) return json({ error: 'Torneo inexistente.' });
     if (ctx.t.status !== 'live') return json({ error: 'El torneo no está en curso.' });
     const m = ctx.state[b.match_id];
-    if (!m || m.result || m.skipped || m.auto || !isReal(m.a) || !isReal(m.b)) return json({ error: 'Ese enfrentamiento no está listo para jugarse o ya terminó.' });
+    if (!m || m.skipped || m.auto || !isReal(m.a) || !isReal(m.b)) return json({ error: 'Ese enfrentamiento todavía no tiene definidos a sus dos rivales.' });
     const a = m.a;
     const c = m.b;
+    let games: Game[] = ctx.games.filter((g) => g.match_id === b.match_id).map(rowToGame).sort((x, y) => x.game_no - y.game_no);
 
+    const tidy = async () => { // borra lo que ya no corresponde al bracket actual
+      let after = (await load(sb, ctx.t.id))!;
+      for (const r of after.rows.filter((x) => !after.state[x.match_id]?.result)) {
+        await sb.from('match_results').delete().eq('tournament_id', ctx.t.id).eq('match_id', r.match_id);
+        await audit(sb, who.email, 'PRUNE_RESULT', 'match_results', `${ctx.t.id}:${r.match_id}`, r, null);
+      }
+      after = (await load(sb, ctx.t.id))!;
+      await pruneGames(sb, after, who.email);
+      return after;
+    };
+
+    if (b.action === 'undo') {
+      const last = games[games.length - 1];
+      if (!last) return json({ error: 'Este enfrentamiento todavía no tiene partidas para deshacer.' });
+      if (m.result) {
+        const dep = dependentsWithResult(ctx, b.match_id);
+        if (dep.length && !b.confirm_cascade) return json({ needs_confirm: true, message: `Deshacer esta partida reabre la serie y borra ${dep.length} resultado(s) posteriores.` });
+      }
+      await sb.from('games').delete().eq('tournament_id', ctx.t.id).eq('match_id', b.match_id).eq('game_no', last.game_no);
+      await audit(sb, who.email, 'UNDO_GAME', 'games', `${ctx.t.id}:${b.match_id}:${last.game_no}`, last, null);
+      if (m.result) {
+        await sb.from('match_results').delete().eq('tournament_id', ctx.t.id).eq('match_id', b.match_id);
+        await audit(sb, who.email, 'CLEAR_RESULT', 'match_results', `${ctx.t.id}:${b.match_id}`, ctx.results[b.match_id], { reason: 'partida deshecha' });
+      }
+      await tidy();
+      return json({ ok: true });
+    }
+
+    if (m.result) return json({ error: 'La serie ya terminó. Si hay un error, deshacé la última partida.' });
     const nowMs = Date.now();
     const atMs = b.at ? Date.parse(b.at) : nowMs;
     if (Number.isNaN(atMs) || atMs > nowMs + 60_000) return json({ error: 'La hora no puede estar en el futuro.' });
     const at = new Date(atMs).toISOString();
-
-    let games: Game[] = ctx.games.filter((g) => g.match_id === b.match_id).map(rowToGame);
     const first = firstReadyAt(ctx, m.def);
     const last = games[games.length - 1];
-    if (!last || last.winner) { // todavía no existe la partida abierta: se crea en el instante en que quedó disponible
-      const ready = last ? (last.decided_at as string) : first;
-      games = advance({ bestOf: m.def.bestOf, a, b: c, games, firstReadyAt: first, now: ready }).games;
+    if (!last || last.winner) { // se abre la partida siguiente (sin ninguna derrota automática)
+      games = advance({ bestOf: m.def.bestOf, a, b: c, games, firstReadyAt: first, now: last ? (last.decided_at as string) : first, autoForfeit: false }).games;
     }
     const open = games[games.length - 1];
-    if (!open || open.winner) return json({ error: 'No hay una partida abierta: todavía no corresponde jugarla o la serie ya terminó.' });
+    if (!open || open.winner) return json({ error: 'La serie ya está decidida.' });
 
     let updated: Game;
     if (b.action === 'winner') {
       if (b.winner_side !== 'a' && b.winner_side !== 'b') return json({ error: 'Indicá quién ganó.' });
-      if (atMs < Date.parse(open.ready_at)) return json({ error: 'La hora es anterior al momento en que la partida estaba disponible.' });
       updated = recordWinner(open, b.winner_side === 'a' ? a : c, at, (b.note ?? '').trim() || null);
     } else {
-      const r = applyEvent(open, a, c, b.action as 'invite' | 'accept', at);
+      if (b.loser_side !== 'a' && b.loser_side !== 'b') return json({ error: 'Indicá quién no se presentó.' });
+      const r = manualForfeit(open, a, c, b.loser_side === 'a' ? a : c, b.kind === 'accept' ? 'accept' : 'invite', at);
       if (r.error) return json({ error: r.error });
-      updated = r.game;
+      updated = { ...r.game, note: (b.note ?? '').trim() || null };
     }
     games[games.length - 1] = updated;
-
-    const out = advance({ bestOf: m.def.bestOf, a, b: c, games, firstReadyAt: first, now: new Date().toISOString() });
+    const out = advance({ bestOf: m.def.bestOf, a, b: c, games, firstReadyAt: first, now: new Date().toISOString(), autoForfeit: false });
     await saveSeries(sb, ctx, b.match_id, out, who.email);
-    const after = await load(sb, ctx.t.id);
-    if (after) { await pruneGames(sb, after, who.email); await finalize(sb, after); }
+    const after = await tidy();
+    await finalize(sb, after);
     return json({ ok: true, decided: !!out.decided });
   } catch (e) {
     return json({ error: (e as Error).message });

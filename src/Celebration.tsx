@@ -1,12 +1,13 @@
 import { useEffect, useRef } from 'react';
+import { Flag } from './ui';
 
-interface Info { name: string; clan: string | null; logo: string | null; flag: string; country: string | null; tournament: string }
+interface Info { name: string; clan: string | null; logo: string | null; countryCode: string | null; country: string | null; tournament: string }
 
 /** Barra fija con el campeón: permanece en "Torneo actual" hasta que empieza un torneo nuevo. */
 export function ChampionBar({ info, onOpen }: { info: Info; onOpen: () => void }) {
   return (
     <button className="cbar" onClick={onOpen}>
-      <span aria-hidden="true">🏆</span> Campeón de {info.tournament}: <b>{info.flag} {info.name}</b> <u>Ver celebración</u>
+      <span aria-hidden="true">🏆</span> Campeón de {info.tournament}: <b>{info.countryCode && <Flag code={info.countryCode} size={20} />} {info.name}</b> <u>Ver celebración</u>
     </button>
   );
 }
@@ -57,7 +58,7 @@ export function Celebration({ info, onClose }: { info: Info; onClose: () => void
         <p className="kicker">{info.tournament}</p>
         <div className="trophy" aria-hidden="true">🏆</div>
         <h2>Campeón</h2>
-        <h1>{info.flag} {info.name}</h1>
+        <h1>{info.countryCode && <Flag code={info.countryCode} size={48} />} {info.name}</h1>
         {(info.logo || info.clan) && (
           <p className="cl">{info.logo && <img src={info.logo} alt="" />}{info.clan}</p>
         )}

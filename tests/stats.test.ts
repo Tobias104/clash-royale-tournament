@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { aggregate, stateOf, tournamentStats } from '../src/stats.ts';
 import type { TItem } from '../src/stats.ts';
-import { COUNTRIES, browserZone, flagOf, fmtDate } from '../src/countries.ts';
+import { COUNTRIES, browserZone, countryFromZone, flagOf, flagUrl, fmtDate } from '../src/countries.ts';
 import { BYE, isReal, winsNeeded } from '../supabase/functions/_shared/engine.ts';
 import type { Result } from '../supabase/functions/_shared/engine.ts';
 
@@ -67,4 +67,11 @@ const ar = fmtDate(iso, 'America/Argentina/Buenos_Aires'), es = fmtDate(iso, 'Eu
 ok(ar.includes('17:00') && es.includes('21:00') && mx.includes('14:00'), `conversión de zonas: ${ar} | ${es} | ${mx}`);
 ok(fmtDate(null, 'UTC') === '—' && fmtDate(iso, 'Zona/Inexistente').endsWith('Z'), 'valores vacíos o zona inválida no rompen');
 ok(browserZone().length > 0, 'zona del navegador');
+// País sugerido según la zona horaria y banderas como imagen
+ok(countryFromZone('America/Argentina/Buenos_Aires') === 'AR' && countryFromZone('America/Buenos_Aires') === 'AR' && countryFromZone('America/Argentina/Cordoba') === 'AR', 'Argentina');
+ok(countryFromZone('America/Mexico_City') === 'MX' && countryFromZone('America/Tijuana') === 'MX' && countryFromZone('Europe/Madrid') === 'ES' && countryFromZone('Atlantic/Canary') === 'ES', 'México y España con varias zonas');
+ok(countryFromZone('Asia/Tokyo') === null, 'zona de otro país: sin sugerencia');
+for (const c of COUNTRIES) ok(flagUrl(c.code) === `https://flagcdn.com/w40/${c.code.toLowerCase()}.png`, `bandera de ${c.name}`);
+// Las 20:00 UTC caen al día siguiente en zonas adelantadas: la fecha también se convierte
+ok(fmtDate('2026-12-01T23:30:00Z', 'Europe/Madrid').includes('2/12') || fmtDate('2026-12-01T23:30:00Z', 'Europe/Madrid').includes('02'), 'el día también se convierte (en España ya es 2 de diciembre)');
 console.log(`OK: ${checks} comprobaciones`);

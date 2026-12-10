@@ -1,10 +1,10 @@
 // Ejecutar: node --experimental-strip-types supabase/functions/_shared/series.test.ts
 import assert from 'node:assert/strict';
-import { advance, applyEvent, deadlineOf, recordWinner } from './series.ts';
+import { advance, applyEvent, deadlineOf, manualForfeit, recordWinner } from './series.ts';
 import type { BattleEv, Game } from './series.ts';
 import { buildBracket, feeders } from './engine.ts';
 import type { BestOf } from './engine.ts';
-import { buildSchedule, durationMs } from './schedule.ts';
+import { buildSchedule, durationMs, groupTandas } from './schedule.ts';
 
 let checks = 0;
 const ok = (c: unknown, m: string) => { checks++; assert.ok(c, m); };
@@ -101,4 +101,35 @@ for (const size of [8, 16] as const) {
 const s8 = buildSchedule(buildBracket(8), t0);
 ok(s8['W1.1'].start === t0 && s8['L1.1'].start === t0 + 30 * 60_000 && s8['W2.1'].start === t0 + 30 * 60_000, 'L1 y W2 arrancan juntos (en paralelo)');
 ok(s8['L2.1'].start === s8['W2.1'].end, 'L2 espera la semifinal del bracket principal (BO5)');
+// 9) Modo manual: los plazos solo se informan, nunca hay derrotas automáticas
+{
+  const man = (now: number, games: Game[] = []) => advance({ bestOf: 3, a: A, b: B, games, firstReadyAt: at(0), now: at(now), autoForfeit: false });
+  const g1 = man(0).games;
+  ok(g1.length === 1 && g1[0].status === 'pending', 'se crea la primera partida');
+  const later = man(24 * 60, g1);
+  ok(later.games.length === 1 && !later.games[0].winner && !later.decided, 'un día después sigue abierta: no se pierde nada sola');
+  ok(!man(5000).decided, 'aunque pase mucho tiempo nunca se decide una serie sin que la organización cargue algo');
+  const f = manualForfeit(g1[0], A, B, A, 'invite', at(7));
+  ok(!f.error && f.game.winner === B && f.game.status === 'forfeit_invite' && f.game.source === 'manual', 'ausencia declarada a mano');
+  ok(!!manualForfeit(g1[0], A, B, A, 'invite', 'no-es-una-fecha').error, 'hora inválida');
+  ok(!!manualForfeit(g1[0], A, B, 'otro', 'accept', at(7)).error, 'jugador ajeno');
+  ok(!!manualForfeit(f.game, A, B, B, 'accept', at(9)).error, 'partida ya terminada');
+  const w1 = recordWinner(g1[0], A, at(3));
+  const next = man(3, [w1]);
+  ok(next.games.length === 2 && next.games[1].inviter === B, 'tras cargar un ganador se habilita la partida siguiente');
+}
+// 10) Tiempos estimados personalizables y tandas
+{
+  const defs = buildBracket(8);
+  const est = { bo3: 45, bo5: 70 };
+  const s = buildSchedule(defs, t0, est);
+  for (const d of defs) ok(s[d.id].end - s[d.id].start === (d.bestOf === 5 ? 70 : 45) * 60_000, 'duración personalizada ' + d.id);
+  ok(durationMs(3) === 30 * 60_000 && durationMs(5) === 50 * 60_000, 'valores por defecto 30 y 50 minutos');
+  const tandas = groupTandas(defs.map((d) => ({ id: d.id, start: s[d.id].start, conditional: s[d.id].conditional })));
+  ok(tandas[0].start === t0 && tandas[0].ids.length === 4, 'tanda 1: los 4 partidos de la primera ronda a la vez');
+  ok(tandas.every((x, i) => i === 0 || x.start > tandas[i - 1].start), 'tandas en orden de hora');
+  ok(tandas.reduce((a, x) => a + x.ids.length, 0) === defs.length, 'todos los partidos están en alguna tanda');
+  ok(tandas[tandas.length - 1].conditional && tandas[tandas.length - 1].ids.join() === 'GF2', 'el Reset queda solo, al final y marcado como condicional');
+  ok(tandas[1].ids.includes('W2.1') && tandas[1].ids.includes('L1.1'), 'la tanda 2 junta lo que se juega en paralelo');
+}
 console.log(`OK: ${checks} comprobaciones`);

@@ -225,7 +225,7 @@ export function feeders(def: MatchDef): string[] {
   return out;
 }
 
-// ===== Series y plazos =====
+// ===== Series =====
 // Reglas de una serie (BO3/BO5) jugada con batallas amistosas 1 vs 1: invitaciones, plazos, ausencias y resultado.
 // Código puro y probado: lo usan las funciones del servidor y el sitio.
 
@@ -286,7 +286,7 @@ export function recordWinner(g: Game, winner: string, at: string, note: string |
   return { ...g, winner, status: 'played', decided_at: at, source: 'manual', note };
 }
 
-export interface AdvanceIn { bestOf: BestOf; a: string; b: string; games: Game[]; firstReadyAt: string; now: string; battles?: BattleEv[] }
+export interface AdvanceIn { bestOf: BestOf; a: string; b: string; games: Game[]; firstReadyAt: string; now: string; battles?: BattleEv[]; autoForfeit?: boolean }
 export interface AdvanceOut {
   games: Game[];
   decided: { winner: string; score_a: number; score_b: number; decided_at: string } | null;
@@ -326,7 +326,7 @@ export function advance(p: AdvanceIn): AdvanceOut {
       continue;
     }
     const dl = deadlineOf(last);
-    if (dl !== null && now > dl) {
+    if (p.autoForfeit !== false && dl !== null && now > dl) { // con autoForfeit en false (modo manual) los plazos solo se informan
       const invitee = last.inviter === p.a ? p.b : p.a;
       Object.assign(last, last.status === 'pending' ? lose(last, invitee, 'forfeit_invite', dl) : lose(last, last.inviter, 'forfeit_accept', dl));
       continue;
@@ -341,23 +341,44 @@ export function advance(p: AdvanceIn): AdvanceOut {
   return { games, decided };
 }
 
+/** Derrota por ausencia declarada a mano por la organización (nunca ocurre sola en el modo manual). */
+export function manualForfeit(g: Game, a: string, b: string, loser: string, kind: 'invite' | 'accept', at: string): { game: Game; error?: string } {
+  if (g.winner) return { game: g, error: 'La partida ya terminó.' };
+  if (loser !== a && loser !== b) return { game: g, error: 'Jugador inválido.' };
+  const t = toMs(at);
+  if (Number.isNaN(t)) return { game: g, error: 'Hora inválida.' };
+  return { game: { ...g, winner: loser === a ? b : a, status: kind === 'invite' ? 'forfeit_invite' : 'forfeit_accept', decided_at: at, source: 'manual' } };
+}
+
 // ===== Calendario =====
 // Calendario automático: cada partido empieza cuando termina, en el peor caso, todo lo que lo alimenta.
 // Los partidos que pueden jugarse a la vez empiezan a la misma hora.
 
 export const GAME_MINUTES = 10; // 5 min para invitar + 5 min para aceptar, por partida
-export const durationMs = (bestOf: number): number => bestOf * GAME_MINUTES * 60_000; // BO3: 30 min, BO5: 50 min
+// Estimación (en minutos) de lo que dura una serie. Por defecto: BO3 30 min y BO5 50 min; la organización puede cambiarlas.
+export interface Estimates { bo3: number; bo5: number }
+export const DEFAULT_EST: Estimates = { bo3: 30, bo5: 50 };
+export const durationMs = (bestOf: number, est: Estimates = DEFAULT_EST): number => (bestOf === 5 ? est.bo5 : est.bo3) * 60_000;
 
 export interface Planned { start: number; end: number; conditional: boolean }
 
-export function buildSchedule(defs: MatchDef[], startMs: number): Record<string, Planned> {
+export function buildSchedule(defs: MatchDef[], startMs: number, est: Estimates = DEFAULT_EST): Record<string, Planned> {
   const out: Record<string, Planned> = {};
   for (const d of defs) {
     const fs = feeders(d);
     const start = fs.length ? Math.max(...fs.map((f) => out[f].end)) : startMs;
-    out[d.id] = { start, end: start + durationMs(d.bestOf), conditional: d.id === 'GF2' }; // el Reset solo se juega si hace falta
+    out[d.id] = { start, end: start + durationMs(d.bestOf, est), conditional: d.id === 'GF2' }; // el Reset solo se juega si hace falta
   }
   return out;
+}
+
+export interface Tanda { start: number; ids: string[]; conditional: boolean }
+
+/** Agrupa en "tandas" los partidos que empiezan a la misma hora. */
+export function groupTandas(rows: { id: string; start: number; conditional?: boolean }[]): Tanda[] {
+  const by = new Map<number, { id: string; conditional: boolean }[]>();
+  for (const r of rows) by.set(r.start, [...(by.get(r.start) ?? []), { id: r.id, conditional: !!r.conditional }]);
+  return [...by.entries()].sort((x, y) => x[0] - y[0]).map(([start, list]) => ({ start, ids: list.map((x) => x.id), conditional: list.every((x) => x.conditional) }));
 }
 
 // ===== Utilidades del servidor =====
@@ -386,7 +407,7 @@ export async function staffOf(sb: Client, req: Request): Promise<{ email: string
 export interface Part { id: string; slot: number; display_name: string; player_tag: string }
 export type GameRow = Game & { tournament_id: string; match_id: string };
 export interface Ctx {
-  t: { id: string; size: number; status: string; start_at: string | null; planned_start: string | null; schedule_published_at: string | null; bo_overrides: Record<string, unknown> };
+  t: { id: string; size: number; status: string; start_at: string | null; planned_start: string | null; schedule_published_at: string | null; bo_overrides: Record<string, unknown>; est_bo3_min: number; est_bo5_min: number };
   parts: Part[];
   rows: (Result & { decided_at: string })[];
   games: GameRow[];
@@ -474,9 +495,22 @@ export async function finalize(sb: Client, ctx: Ctx): Promise<boolean> {
   return !error;
 }
 
+/** Partidos que dependen (directa o indirectamente) de otro y ya tienen resultado. */
+export function dependentsWithResult(ctx: Ctx, matchId: string): string[] {
+  const dep = new Set<string>([matchId]);
+  for (let moved = true; moved;) {
+    moved = false;
+    for (const d of ctx.defs) {
+      if (dep.has(d.id)) continue;
+      if ([d.a, d.b].some((s) => ('win' in s && dep.has(s.win)) || ('lose' in s && dep.has(s.lose)) || ('same' in s && dep.has(s.same)))) { dep.add(d.id); moved = true; }
+    }
+  }
+  return [...dep].filter((id) => id !== matchId && ctx.state[id]?.result);
+}
+
 // ===== Función schedule =====
 
-interface Body { tournament_id?: string; action?: string; planned_start?: string; confirm?: boolean; match_id?: string; scheduled_at?: string; reason?: string }
+interface Body { tournament_id?: string; action?: string; planned_start?: string; est_bo3_min?: number; est_bo5_min?: number; confirm?: boolean; match_id?: string; scheduled_at?: string; reason?: string }
 
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });
@@ -491,6 +525,7 @@ Deno.serve(async (req) => {
     if (ctx.t.status === 'finished') return json({ error: 'El torneo ya terminó.' });
     const published = !!ctx.t.schedule_published_at;
     const key = (id: string) => `${ctx.t.id}:${id}`;
+    const est: Estimates = { bo3: ctx.t.est_bo3_min ?? 30, bo5: ctx.t.est_bo5_min ?? 50 };
 
     if (b.action === 'generate') {
       const startIso = b.planned_start ?? ctx.t.planned_start;
@@ -498,11 +533,14 @@ Deno.serve(async (req) => {
       if (Number.isNaN(start)) return json({ error: 'Elegí primero la fecha y hora de inicio.' });
       if (published && !b.confirm) return json({ needs_confirm: true, message: 'El calendario ya está publicado. Volver a generarlo cambia los horarios de todos los partidos.' });
       if (published && who.role === 'organizer') return json({ error: 'Con el calendario publicado, solo un administrador puede regenerarlo.' });
-      const plan = buildSchedule(ctx.defs, start);
+      const e3 = b.est_bo3_min === undefined ? est.bo3 : Number(b.est_bo3_min);
+      const e5 = b.est_bo5_min === undefined ? est.bo5 : Number(b.est_bo5_min);
+      if (!Number.isInteger(e3) || e3 < 5 || e3 > 240 || !Number.isInteger(e5) || e5 < 5 || e5 > 400) return json({ error: 'Los tiempos estimados tienen que ser números enteros de minutos (BO3 entre 5 y 240, BO5 entre 5 y 400).' });
+      const plan = buildSchedule(ctx.defs, start, { bo3: e3, bo5: e5 });
       const rows = ctx.defs.map((d) => ({ tournament_id: ctx.t.id, match_id: d.id, scheduled_at: new Date(plan[d.id].start).toISOString(), conditional: plan[d.id].conditional }));
       const { error } = await sb.from('match_schedule').upsert(rows);
       if (error) return json({ error: error.message });
-      await sb.from('tournaments').update({ planned_start: new Date(start).toISOString() }).eq('id', ctx.t.id);
+      await sb.from('tournaments').update({ planned_start: new Date(start).toISOString(), est_bo3_min: e3, est_bo5_min: e5 }).eq('id', ctx.t.id);
       await audit(sb, who.email, published ? 'REGENERATE_SCHEDULE' : 'GENERATE_SCHEDULE', 'match_schedule', ctx.t.id, ctx.schedule, Object.fromEntries(rows.map((r) => [r.match_id, r.scheduled_at])));
       return json({ ok: true, matches: rows.length });
     }
@@ -530,7 +568,7 @@ Deno.serve(async (req) => {
       // No puede empezar antes de que terminen (en el peor caso) los partidos que lo alimentan.
       for (const f of feeders(def)) {
         const fd = ctx.defs.find((d) => d.id === f);
-        if (fd && ctx.schedule[f] && at < Date.parse(ctx.schedule[f]) + durationMs(fd.bestOf)) return json({ error: `No puede empezar antes de que termine «${fd.label}».` });
+        if (fd && ctx.schedule[f] && at < Date.parse(ctx.schedule[f]) + durationMs(fd.bestOf, est)) return json({ error: `No puede empezar antes de que termine «${fd.label}».` });
       }
       const row = { tournament_id: ctx.t.id, match_id: def.id, scheduled_at: new Date(at).toISOString(), conditional: def.id === 'GF2' };
       const { error } = await sb.from('match_schedule').upsert(row);

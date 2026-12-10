@@ -15,6 +15,8 @@ export interface Tournament {
   created_at: string;
   planned_start: string | null;
   schedule_published_at: string | null;
+  est_bo3_min?: number;
+  est_bo5_min?: number;
 }
 export interface Participant {
   id: string;
@@ -25,6 +27,8 @@ export interface Participant {
   clan_name: string | null;
   country: string | null;
   clan_logo_url: string | null;
+  clan_tag?: string | null;
+  clan_logo_bg?: string | null;
 }
 
 export type GameRow = Game & { tournament_id: string; match_id: string };

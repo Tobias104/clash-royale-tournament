@@ -225,7 +225,7 @@ export function feeders(def: MatchDef): string[] {
   return out;
 }
 
-// ===== Series y plazos =====
+// ===== Series =====
 // Reglas de una serie (BO3/BO5) jugada con batallas amistosas 1 vs 1: invitaciones, plazos, ausencias y resultado.
 // Código puro y probado: lo usan las funciones del servidor y el sitio.
 
@@ -286,7 +286,7 @@ export function recordWinner(g: Game, winner: string, at: string, note: string |
   return { ...g, winner, status: 'played', decided_at: at, source: 'manual', note };
 }
 
-export interface AdvanceIn { bestOf: BestOf; a: string; b: string; games: Game[]; firstReadyAt: string; now: string; battles?: BattleEv[] }
+export interface AdvanceIn { bestOf: BestOf; a: string; b: string; games: Game[]; firstReadyAt: string; now: string; battles?: BattleEv[]; autoForfeit?: boolean }
 export interface AdvanceOut {
   games: Game[];
   decided: { winner: string; score_a: number; score_b: number; decided_at: string } | null;
@@ -326,7 +326,7 @@ export function advance(p: AdvanceIn): AdvanceOut {
       continue;
     }
     const dl = deadlineOf(last);
-    if (dl !== null && now > dl) {
+    if (p.autoForfeit !== false && dl !== null && now > dl) { // con autoForfeit en false (modo manual) los plazos solo se informan
       const invitee = last.inviter === p.a ? p.b : p.a;
       Object.assign(last, last.status === 'pending' ? lose(last, invitee, 'forfeit_invite', dl) : lose(last, last.inviter, 'forfeit_accept', dl));
       continue;
@@ -341,23 +341,44 @@ export function advance(p: AdvanceIn): AdvanceOut {
   return { games, decided };
 }
 
+/** Derrota por ausencia declarada a mano por la organización (nunca ocurre sola en el modo manual). */
+export function manualForfeit(g: Game, a: string, b: string, loser: string, kind: 'invite' | 'accept', at: string): { game: Game; error?: string } {
+  if (g.winner) return { game: g, error: 'La partida ya terminó.' };
+  if (loser !== a && loser !== b) return { game: g, error: 'Jugador inválido.' };
+  const t = toMs(at);
+  if (Number.isNaN(t)) return { game: g, error: 'Hora inválida.' };
+  return { game: { ...g, winner: loser === a ? b : a, status: kind === 'invite' ? 'forfeit_invite' : 'forfeit_accept', decided_at: at, source: 'manual' } };
+}
+
 // ===== Calendario =====
 // Calendario automático: cada partido empieza cuando termina, en el peor caso, todo lo que lo alimenta.
 // Los partidos que pueden jugarse a la vez empiezan a la misma hora.
 
 export const GAME_MINUTES = 10; // 5 min para invitar + 5 min para aceptar, por partida
-export const durationMs = (bestOf: number): number => bestOf * GAME_MINUTES * 60_000; // BO3: 30 min, BO5: 50 min
+// Estimación (en minutos) de lo que dura una serie. Por defecto: BO3 30 min y BO5 50 min; la organización puede cambiarlas.
+export interface Estimates { bo3: number; bo5: number }
+export const DEFAULT_EST: Estimates = { bo3: 30, bo5: 50 };
+export const durationMs = (bestOf: number, est: Estimates = DEFAULT_EST): number => (bestOf === 5 ? est.bo5 : est.bo3) * 60_000;
 
 export interface Planned { start: number; end: number; conditional: boolean }
 
-export function buildSchedule(defs: MatchDef[], startMs: number): Record<string, Planned> {
+export function buildSchedule(defs: MatchDef[], startMs: number, est: Estimates = DEFAULT_EST): Record<string, Planned> {
   const out: Record<string, Planned> = {};
   for (const d of defs) {
     const fs = feeders(d);
     const start = fs.length ? Math.max(...fs.map((f) => out[f].end)) : startMs;
-    out[d.id] = { start, end: start + durationMs(d.bestOf), conditional: d.id === 'GF2' }; // el Reset solo se juega si hace falta
+    out[d.id] = { start, end: start + durationMs(d.bestOf, est), conditional: d.id === 'GF2' }; // el Reset solo se juega si hace falta
   }
   return out;
+}
+
+export interface Tanda { start: number; ids: string[]; conditional: boolean }
+
+/** Agrupa en "tandas" los partidos que empiezan a la misma hora. */
+export function groupTandas(rows: { id: string; start: number; conditional?: boolean }[]): Tanda[] {
+  const by = new Map<number, { id: string; conditional: boolean }[]>();
+  for (const r of rows) by.set(r.start, [...(by.get(r.start) ?? []), { id: r.id, conditional: !!r.conditional }]);
+  return [...by.entries()].sort((x, y) => x[0] - y[0]).map(([start, list]) => ({ start, ids: list.map((x) => x.id), conditional: list.every((x) => x.conditional) }));
 }
 
 // ===== Utilidades del servidor =====
@@ -386,7 +407,7 @@ export async function staffOf(sb: Client, req: Request): Promise<{ email: string
 export interface Part { id: string; slot: number; display_name: string; player_tag: string }
 export type GameRow = Game & { tournament_id: string; match_id: string };
 export interface Ctx {
-  t: { id: string; size: number; status: string; start_at: string | null; planned_start: string | null; schedule_published_at: string | null; bo_overrides: Record<string, unknown> };
+  t: { id: string; size: number; status: string; start_at: string | null; planned_start: string | null; schedule_published_at: string | null; bo_overrides: Record<string, unknown>; est_bo3_min: number; est_bo5_min: number };
   parts: Part[];
   rows: (Result & { decided_at: string })[];
   games: GameRow[];
@@ -472,6 +493,19 @@ export async function finalize(sb: Client, ctx: Ctx): Promise<boolean> {
     status: 'finished', champion_id: champion, runner_up_id: isReal(runnerUp) ? runnerUp : null, finished_at: new Date().toISOString(),
   }).eq('id', ctx.t.id);
   return !error;
+}
+
+/** Partidos que dependen (directa o indirectamente) de otro y ya tienen resultado. */
+export function dependentsWithResult(ctx: Ctx, matchId: string): string[] {
+  const dep = new Set<string>([matchId]);
+  for (let moved = true; moved;) {
+    moved = false;
+    for (const d of ctx.defs) {
+      if (dep.has(d.id)) continue;
+      if ([d.a, d.b].some((s) => ('win' in s && dep.has(s.win)) || ('lose' in s && dep.has(s.lose)) || ('same' in s && dep.has(s.same)))) { dep.add(d.id); moved = true; }
+    }
+  }
+  return [...dep].filter((id) => id !== matchId && ctx.state[id]?.result);
 }
 
 // ===== Función result =====
